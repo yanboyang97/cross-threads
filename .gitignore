@@ -1,0 +1,19 @@
+# Dependencies & build output
+node_modules/
+dist/
+
+# Runtime & user state (never commit personal data)
+remote-hosts.json
+remote-cache/
+prefs.json
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+*.log
+.env
+.env.*

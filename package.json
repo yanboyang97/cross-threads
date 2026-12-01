@@ -1,0 +1,36 @@
+{
+  "name": "cross-threads",
+  "version": "0.3.0",
+  "type": "module",
+  "license": "MIT",
+  "author": "Cross Threads Contributors",
+  "description": "Read-only unified conversation sidebar & cross-reference MCP App for Antigravity 2.0 and Codex Desktop across local and SSH remote hosts",
+  "keywords": [
+    "mcp",
+    "mcp-app",
+    "antigravity",
+    "codex",
+    "ssh",
+    "sidebar",
+    "conversations"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test test/*.test.mjs",
+    "deploy": "node scripts/deploy.mjs --all",
+    "deploy:agy": "node scripts/deploy.mjs --agy-only",
+    "deploy:codex": "node scripts/deploy.mjs --codex-only",
+    "uninstall:local": "node scripts/deploy.mjs --uninstall"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}

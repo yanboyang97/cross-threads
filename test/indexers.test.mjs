@@ -1,0 +1,239 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import { normalizeFsPath, pathKey, uriToLocalPath, isPathInside, isCodexQuickChatPath } from '../src/paths.mjs';
+import { ensureSqliteReady } from '../src/sqliteCompat.mjs';
+import { buildUnifiedIndex, listUnifiedThreads, readUnifiedThread, searchUnifiedThreads } from '../src/unifiedIndex.mjs';
+
+let NodeDatabaseSync = null;
+try {
+  const mod = await import('node:sqlite');
+  NodeDatabaseSync = mod?.DatabaseSync || null;
+} catch {
+  NodeDatabaseSync = null;
+}
+
+/**
+ * Helper to create temporary SQLite fixtures on both Node 22.5+ (`node:sqlite`)
+ * and Node 18/20 (Python 3 stdlib `sqlite3`).
+ */
+function initFixtureDb(dbPath, statements) {
+  if (NodeDatabaseSync) {
+    const db = new NodeDatabaseSync(dbPath);
+    try {
+      for (const item of statements) {
+        if (typeof item === 'string') {
+          db.exec(item);
+        } else {
+          db.prepare(item.sql).run(...(item.params || []));
+        }
+      }
+    } finally {
+      db.close();
+    }
+    return;
+  }
+
+  const pyScript = [
+    'import json, sqlite3, sys',
+    'db_path, payload = sys.argv[1], json.loads(sys.argv[2])',
+    'conn = sqlite3.connect(db_path)',
+    'for item in payload:',
+    '    if isinstance(item, str):',
+    '        conn.executescript(item)',
+    '    else:',
+    '        conn.execute(item["sql"], item.get("params", []))',
+    'conn.commit()',
+    'conn.close()',
+  ].join('\n');
+
+  execFileSync('python3', ['-c', pyScript, dbPath, JSON.stringify(statements)], { stdio: 'inherit' });
+}
+
+test('path normalization unifies AGY file URIs and Codex Windows extended paths', () => {
+  const agyPath = uriToLocalPath('file:///d%3A/projects/Demo%20App');
+  const codexPath = normalizeFsPath('\\\\?\\D:\\projects\\Demo App\\');
+  assert.equal(agyPath, 'D:\\projects\\Demo App');
+  assert.equal(codexPath, 'D:\\projects\\Demo App');
+  assert.equal(pathKey(agyPath), pathKey(codexPath));
+  assert.equal(isPathInside('D:\\projects\\Demo App\\src', agyPath), true);
+  assert.equal(isCodexQuickChatPath('C:\\Users\\alice\\Documents\\Codex\\2026-11-19\\b'), true);
+  assert.equal(isCodexQuickChatPath('D:\\projects\\Demo App'), false);
+});
+
+test('path normalization preserves Linux POSIX paths and case sensitivity on Windows', () => {
+  const posixUri = uriToLocalPath('file:///home/alice/projects/demo-app/');
+  assert.equal(posixUri, '/home/alice/projects/demo-app');
+  assert.equal(pathKey(posixUri), '/home/alice/projects/demo-app');
+  assert.notEqual(pathKey('/home/alice/projects/DemoApp'), pathKey('/home/alice/projects/demoapp'));
+  assert.equal(isPathInside('/home/alice/projects/demo-app/src/main.py', posixUri), true);
+  assert.equal(isPathInside('/home/alice/projects/demo-app2', posixUri), false);
+});
+
+test('unified index merges shared project threads across AGY and Codex and reads transcripts cleanly', async () => {
+  await ensureSqliteReady();
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cross-threads-test-'));
+  try {
+    const agyAppDir = path.join(tmpRoot, 'agy_app');
+    const agyConfigDir = path.join(tmpRoot, 'agy_cfg');
+    const codexDir = path.join(tmpRoot, 'codex');
+
+    fs.mkdirSync(path.join(agyConfigDir, 'projects'), { recursive: true });
+    fs.mkdirSync(path.join(agyAppDir, 'annotations'), { recursive: true });
+    fs.mkdirSync(path.join(agyAppDir, 'brain', 'agy-1', '.system_generated', 'logs'), { recursive: true });
+    fs.mkdirSync(path.join(codexDir, 'sessions', '2026', '11', '30'), { recursive: true });
+
+    // AGY project config
+    fs.writeFileSync(
+      path.join(agyConfigDir, 'projects', 'p-agy-1.json'),
+      JSON.stringify({
+        id: 'p-agy-1',
+        name: 'Demo App',
+        projectResources: { resources: [{ folderUri: 'file:///d%3A/projects/Demo%20App' }] },
+      })
+    );
+
+    // AGY annotation fallback title
+    fs.writeFileSync(
+      path.join(agyAppDir, 'annotations', 'agy-1.pbtxt'),
+      'title:"AGY 架构方案讨论"\n'
+    );
+
+    // AGY conversation_summaries.db
+    initFixtureDb(path.join(agyAppDir, 'conversation_summaries.db'), [
+      `
+        CREATE TABLE conversation_summaries (
+          conversation_id text PRIMARY KEY,
+          title text NOT NULL DEFAULT "",
+          preview text NOT NULL DEFAULT "",
+          step_count integer NOT NULL DEFAULT 0,
+          last_modified_time datetime NOT NULL,
+          workspace_uris text NOT NULL,
+          status text NOT NULL DEFAULT "",
+          project_id text NOT NULL DEFAULT "",
+          parent_conversation_id text NOT NULL DEFAULT "",
+          nesting_depth integer NOT NULL DEFAULT 0,
+          killed numeric NOT NULL DEFAULT false,
+          last_user_input_time datetime NOT NULL
+        );
+      `,
+      `
+        INSERT INTO conversation_summaries VALUES
+        ('agy-1', '', '请分析当前模块的边界条件', 4, '2026-11-30 10:00:00+00:00', '["file:///d%3A/projects/Demo%20App"]', 'IDLE', 'p-agy-1', '', 0, 0, '2026-11-30 09:50:00+00:00'),
+        ('agy-sub', 'Subagent', 'sub', 2, '2026-11-30 10:05:00+00:00', '["file:///d%3A/projects/Demo%20App"]', 'IDLE', 'p-agy-1', 'agy-1', 1, 0, '2026-11-30 10:05:00+00:00');
+      `,
+    ]);
+
+    // AGY transcript_full.jsonl
+    fs.writeFileSync(
+      path.join(agyAppDir, 'brain', 'agy-1', '.system_generated', 'logs', 'transcript_full.jsonl'),
+      [
+        JSON.stringify({
+          type: 'USER_INPUT',
+          created_at: '2026-11-30T09:50:00Z',
+          content: '<USER_REQUEST>\n请分析当前模块的边界条件\n</USER_REQUEST>\n<ADDITIONAL_METADATA>ignored</ADDITIONAL_METADATA>',
+        }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-11-30T09:50:05Z',
+          tool_calls: [{ name: 'read_file' }],
+        }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-11-30T09:51:00Z',
+          model: 'gemini',
+          content: '核心边界条件在于并发请求超过阈值时的背压策略。',
+        }),
+      ].join('\n')
+    );
+
+    // Codex state_5.sqlite
+    initFixtureDb(path.join(codexDir, 'state_5.sqlite'), [
+      `
+        CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, position INTEGER NOT NULL);
+        CREATE TABLE project_roots (project_id TEXT NOT NULL, position INTEGER NOT NULL, path TEXT NOT NULL);
+        CREATE TABLE threads (
+          id TEXT PRIMARY KEY,
+          rollout_path TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL,
+          source TEXT NOT NULL,
+          cwd TEXT NOT NULL,
+          title TEXT NOT NULL,
+          tokens_used INTEGER NOT NULL DEFAULT 0,
+          has_user_event INTEGER NOT NULL DEFAULT 1,
+          archived INTEGER NOT NULL DEFAULT 0
+        );
+      `,
+      "INSERT INTO projects VALUES ('c-proj-1', 'demo-app', 0);",
+      "INSERT INTO project_roots VALUES ('c-proj-1', 0, 'D:\\projects\\Demo App');",
+      `
+        INSERT INTO threads VALUES
+        ('codex-1', '\\\\?\\C:\\missing.jsonl', 1796000000, 1796050000, 'vscode', '\\\\?\\D:\\projects\\Demo App', 'Codex 性能基准测试', 1200, 1, 0),
+        ('codex-guard', '\\\\?\\C:\\g.jsonl', 1796000000, 1796051000, '{"subagent":{"other":"guardian"}}', '\\\\?\\D:\\projects\\Demo App', 'Guardian review', 100, 1, 0);
+      `,
+    ]);
+
+    // Codex thread_history_1.sqlite
+    initFixtureDb(path.join(codexDir, 'thread_history_1.sqlite'), [
+      `
+        CREATE TABLE thread_items (
+          thread_id TEXT NOT NULL,
+          turn_id TEXT NOT NULL,
+          item_id TEXT NOT NULL,
+          rollout_ordinal INTEGER NOT NULL,
+          created_at_ms INTEGER NOT NULL,
+          item_json TEXT NOT NULL,
+          item_type TEXT NOT NULL
+        );
+      `,
+      {
+        sql: "INSERT INTO thread_items VALUES ('codex-1', 't1', 'i1', 1, 1796050000000, ?, 'userMessage')",
+        params: [JSON.stringify({ type: 'userMessage', content: [{ type: 'text', text: '跑一下并发基准测试' }] })],
+      },
+      {
+        sql: "INSERT INTO thread_items VALUES ('codex-1', 't1', 'i2', 2, 1796050005000, ?, 'commandExecution')",
+        params: [JSON.stringify({ type: 'commandExecution', command: 'python bench.py' })],
+      },
+      {
+        sql: "INSERT INTO thread_items VALUES ('codex-1', 't1', 'i3', 3, 1796050010000, ?, 'agentMessage')",
+        params: [JSON.stringify({ type: 'agentMessage', text: '基准测试已完成，P99 延迟为 12ms。', phase: 'final' })],
+      },
+    ]);
+
+    const opts = { agyAppDir, agyConfigDir, codexDir };
+    const idx = buildUnifiedIndex(opts);
+    assert.equal(idx.projects.length, 1);
+    assert.equal(idx.projects[0].name, 'Demo App');
+    assert.deepEqual(idx.projects[0].aliases, ['demo-app']);
+    assert.equal(idx.projects[0].agyCount, 1);
+    assert.equal(idx.projects[0].codexCount, 1);
+    assert.equal(idx.projects[0].isShared, true);
+
+    // Subagents excluded by default
+    assert.equal(idx.threads.length, 2);
+
+    const listed = listUnifiedThreads({ project: 'demo-app' }, opts);
+    assert.equal(listed.threads.length, 2);
+
+    const agyRead = readUnifiedThread({ source: 'agy', id: 'agy-1' }, opts);
+    assert.equal(agyRead.turns.length, 2);
+    assert.equal(agyRead.turns[0].text, '请分析当前模块的边界条件');
+    assert.equal(agyRead.turns[1].toolsUsed[0].name, 'read_file');
+    assert.match(agyRead.formattedCitation, /AGY 架构方案讨论/);
+
+    const codexRead = readUnifiedThread({ source: 'codex', id: 'codex-1' }, opts);
+    assert.equal(codexRead.turns.length, 2);
+    assert.equal(codexRead.turns[1].text, '基准测试已完成，P99 延迟为 12ms。');
+
+    const searched = searchUnifiedThreads({ query: '背压策略' }, opts);
+    assert.equal(searched.threads.length, 1);
+    assert.equal(searched.threads[0].uid, 'agy:agy-1');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

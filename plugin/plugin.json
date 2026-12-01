@@ -1,0 +1,12 @@
+{
+  "name": "cross-threads",
+  "displayName": "Cross Threads (AGY + Codex)",
+  "version": "0.3.0",
+  "description": "Read-only unified conversation sidebar and cross-reference bridge for Antigravity 2.0 and Codex Desktop across local and extensible SSH remote hosts.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开 Cross Threads 侧边栏，查看本机与远端 SSH 主机上的 AGY 和 Codex 对话",
+    "列出我在本机和远端服务器（如 gpu-server、dev-box）上的所有项目与最近对话",
+    "接入新的 SSH 远端主机并一键部署 Cross Threads 远端插件"
+  ]
+}
