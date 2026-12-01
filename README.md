@@ -1,5 +1,9 @@
 # Cross Threads
 
+[![CI](https://github.com/yanboyang97/cross-threads/actions/workflows/ci.yml/badge.svg)](https://github.com/yanboyang97/cross-threads/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/yanboyang97/cross-threads)](https://github.com/yanboyang97/cross-threads/releases)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+
 **A strictly read-only, native MCP App sidebar and cross-reference bridge for [Antigravity 2.0](https://antigravity.google) and Codex Desktop — spanning your local workstation and extensible SSH remote hosts.**
 
 > **中文简介**：专为交替使用 **Antigravity 2.0 (AGY)** 与 **Codex 桌面端** 的开发者打造的**纯只读、非侵入式**跨工具对话侧边栏与互相引用插件。自动按项目目录聚合双端本地与 SSH 远端主机对话，原生嵌入 AGY 辅助侧边栏和 Codex 桌面端 `...` 菜单，不修改任何原生对话数据库。
@@ -52,13 +56,15 @@ flowchart LR
 ### Install & Deploy Locally
 
 ```bash
-git clone https://github.com/<your-org>/cross-threads.git
+git clone https://github.com/yanboyang97/cross-threads.git
 cd cross-threads
 npm ci
 npm run build
 npm test
 npm run deploy
 ```
+
+> **Prebuilt Release**: You can also download the prebuilt `cross-threads-vX.Y.Z.zip` / `.tar.gz` from [GitHub Releases](https://github.com/yanboyang97/cross-threads/releases), extract it, and run `node scripts/deploy.mjs --all` directly without installing `node_modules`.
 
 `npm run deploy` performs two safe, idempotent steps:
 1. Installs the self-contained plugin into `~/.gemini/config/plugins/cross-threads/` (stamping your active `node` executable path into the local copy of `mcp_config.json`).

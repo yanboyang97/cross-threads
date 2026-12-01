@@ -1,0 +1,88 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  publish-release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build single-file MCP App and server bundles
+        run: npm run build
+
+      - name: Run unit and MCP integration tests
+        run: npm test
+
+      - name: Package prebuilt release archives
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          STAGE="release-stage/cross-threads-${TAG}"
+          mkdir -p "${STAGE}/scripts"
+          cp -r plugin dist "${STAGE}/"
+          cp scripts/deploy.mjs "${STAGE}/scripts/"
+          cp README.md LICENSE SECURITY.md package.json "${STAGE}/"
+
+          mkdir -p release-assets
+          (cd release-stage && zip -r "../release-assets/cross-threads-${TAG}.zip" "cross-threads-${TAG}")
+          tar -czf "release-assets/cross-threads-${TAG}.tar.gz" -C release-stage "cross-threads-${TAG}"
+          (cd release-assets && sha256sum "cross-threads-${TAG}.zip" "cross-threads-${TAG}.tar.gz" > SHA256SUMS.txt)
+
+      - name: Prepare release notes
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          cat <<EOF > release-notes.md
+          ## Cross Threads ${TAG}
+
+          A strictly read-only, native MCP App sidebar and cross-reference bridge for **Antigravity 2.0** and **Codex Desktop** across your local workstation and extensible SSH remote hosts.
+
+          ### Highlights / 核心亮点
+          - **Native Sidebar in Both Apps**: Embeds natively in Antigravity 2.0 (\`aux_pane\` / \`global\`) and Codex Desktop (\`...\` sidebar menu via \`openai/ui\`) with zero external browser/server needed.
+          - **Unified Project Tree**: Automatically merges conversations from Antigravity and Codex under collapsible project folders (supporting both Windows and Linux POSIX paths).
+          - **Clean Reading & 1-Click Referencing**: Strips system/approval/tool-chatter noise, renders XSS-safe Markdown, and supports direct context mounting (\`updateModelContext\`) or 1-line \`read_thread\` cross-references.
+          - **Extensible SSH Remote Hosts (Scheme A + B)**:
+            - **Scheme A**: Auto-discovers and deduplicates physical SSH hosts from \`~/.ssh/config\`, Antigravity, and Codex; syncs and reads remote conversations via a zero-dependency Python 3.6+ stdlib read-only agent with local caching.
+            - **Scheme B**: 1-click remote plugin deployment (\`--local-only\`) to any Linux SSH host (compatible with Node 22.5+ \`node:sqlite\` and Node 18/20 via transparent Python \`sqlite3\` fallback).
+          - **Security Hardened**: Strictly read-only SQLite access (\`?mode=ro\`), SSH argument-injection validation (\`--\`), \`BatchMode=yes\`, \`ClearAllForwardings=yes\`, and zero telemetry.
+
+          ### Quick Install (Prebuilt Archive / 免编译一键安装)
+          1. Download \`cross-threads-${TAG}.zip\` (Windows) or \`cross-threads-${TAG}.tar.gz\` (macOS / Linux) below.
+          2. Extract it and run:
+             \`\`\`bash
+             node scripts/deploy.mjs --all
+             \`\`\`
+          3. Refresh MCP servers in Antigravity 2.0, and restart Codex Desktop (wait 3–5 seconds after quitting).
+
+          *(Or clone the repository and run \`npm ci && npm run build && npm test && npm run deploy\`.)*
+          EOF
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "${TAG}" \
+            release-assets/cross-threads-${TAG}.zip \
+            release-assets/cross-threads-${TAG}.tar.gz \
+            release-assets/SHA256SUMS.txt \
+            --title "Cross Threads ${TAG}" \
+            --notes-file release-notes.md

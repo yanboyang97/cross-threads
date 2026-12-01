@@ -4,6 +4,14 @@
   "type": "module",
   "license": "MIT",
   "author": "Cross Threads Contributors",
+  "homepage": "https://github.com/yanboyang97/cross-threads#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yanboyang97/cross-threads.git"
+  },
+  "bugs": {
+    "url": "https://github.com/yanboyang97/cross-threads/issues"
+  },
   "description": "Read-only unified conversation sidebar & cross-reference MCP App for Antigravity 2.0 and Codex Desktop across local and SSH remote hosts",
   "keywords": [
     "mcp",
