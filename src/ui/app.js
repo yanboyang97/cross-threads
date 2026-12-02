@@ -3,15 +3,18 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from '@modelcontextprotocol/ext-apps';
+import { z } from 'zod';
+import { extractThreadLinks, formatThreadLinksSection, getPathDirname } from '../links.mjs';
 import { escapeHtml, renderMarkdown } from './markdown.js';
 
 const GENERAL_KEY = '__general__';
 const INITIAL_SHOW_PER_PROJECT = 10;
+const ToggleAuxPaneResultSchema = z.object({ isError: z.boolean().optional() }).passthrough();
 
-const mcpApp = new App({ name: 'Cross Threads', version: '0.3.0' }, {}, { autoResize: false });
+const mcpApp = new App({ name: 'Cross Threads', version: '0.4.1' }, {}, { autoResize: false });
 
 const state = {
-  version: '0.3.0',
+  version: '0.4.1',
   localOnly: false,
   localHostname: '',
   local: { projects: [], threads: [], stats: null },
@@ -32,6 +35,19 @@ const state = {
   hostsModalOpen: false,
   selectedUid: '',
   detail: null,
+  threadHistory: [],
+  linksDrawerOpen: false,
+  fileModal: {
+    open: false,
+    loading: false,
+    error: '',
+    data: null,
+    mdAsSource: false,
+    hostId: 'local',
+    hostLabel: '本机',
+    threadId: '',
+    history: [],
+  },
   selectMode: false,
   checkedTurns: new Set(),
   attached: [],
@@ -58,6 +74,7 @@ const elTreeScroll = $('treeScroll');
 const elDetailEmpty = $('detailEmpty');
 const elDetailContent = $('detailContent');
 const elBackBtn = $('backBtn');
+const elThreadNavBackBtn = $('threadNavBackBtn');
 const elCloseDetailBtn = $('closeDetailBtn');
 const elDetailSourceTag = $('detailSourceTag');
 const elDetailTitle = $('detailTitle');
@@ -65,6 +82,8 @@ const elDetailMeta = $('detailMeta');
 const elAttachBtn = $('attachBtn');
 const elSendRefBtn = $('sendRefBtn');
 const elSelectModeBtn = $('selectModeBtn');
+const elLinksToggleBtn = $('linksToggleBtn');
+const elThreadLinksPanel = $('threadLinksPanel');
 const elCopyTextBtn = $('copyTextBtn');
 const elCopyPtrBtn = $('copyPtrBtn');
 const elCommentaryToggle = $('commentaryToggle');
@@ -76,6 +95,14 @@ const elClearTrayBtn = $('clearTrayBtn');
 const elHostsOverlay = $('hostsOverlay');
 const elCloseHostsBtn = $('closeHostsBtn');
 const elHostsDialogBody = $('hostsDialogBody');
+const elFileOverlay = $('fileOverlay');
+const elFileBackBtn = $('fileBackBtn');
+const elFileHostPill = $('fileHostPill');
+const elFileName = $('fileName');
+const elFilePath = $('filePath');
+const elFileActions = $('fileActions');
+const elFileBody = $('fileBody');
+const elCloseFileBtn = $('closeFileBtn');
 const elToast = $('toast');
 
 let toastTimer = null;
@@ -210,6 +237,11 @@ function buildSelectedCitation(detail, checkedSet) {
     lines.push(`### [Turn #${turn.index + 1}] ${who}`);
     lines.push(turn.text || '');
     lines.push('');
+  }
+  const selLinks = extractThreadLinks(chosen, t);
+  const linksSection = formatThreadLinksSection(selLinks, t);
+  if (linksSection) {
+    lines.push(linksSection);
   }
   return { text: lines.join('\n').trim(), turnsLabel: `已选 ${chosen.length} 条` };
 }
@@ -862,7 +894,7 @@ function renderTray() {
     const chip = document.createElement('span');
     chip.className = 'tray-chip';
     const dot = document.createElement('span');
-    dot.className = 'dot ' + (item.source === 'agy' ? 'dot-agy' : 'dot-codex');
+    dot.className = 'dot ' + (item.source === 'agy' ? 'dot-agy' : (item.source === 'codex' ? 'dot-codex' : 'dot-warn'));
     const label = document.createElement('span');
     label.textContent = `${item.title} (${item.turnsLabel})`;
     const rm = document.createElement('button');
@@ -915,13 +947,82 @@ function updateDetailButtons() {
   }
 }
 
+function resolveCachedThread(source, threadId, hostId = 'local') {
+  if (!threadId) return null;
+  const pool = (!hostId || hostId === 'local')
+    ? (state.local?.threads || [])
+    : ((state.remoteGroups || []).find((g) => g.host?.id === hostId)?.threads || []);
+  return pool.find((t) => t.id === threadId && (!source || t.source === source)) || null;
+}
+
+function formatFileSize(bytes) {
+  if (!bytes || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
 function closeDetail() {
   state.selectedUid = '';
   state.detail = null;
+  state.threadHistory = [];
+  state.linksDrawerOpen = false;
   state.selectMode = false;
   state.checkedTurns.clear();
   renderDetail();
   renderTree();
+}
+
+function renderThreadLinksPanel() {
+  const links = state.detail?.links;
+  const files = links?.files || [];
+  const threads = links?.threads || [];
+  const urls = links?.urls || [];
+  const total = files.length + threads.length + urls.length;
+
+  elLinksToggleBtn.style.display = total > 0 ? '' : 'none';
+  elLinksToggleBtn.textContent = `🔗 链接 (${total})`;
+  elLinksToggleBtn.classList.toggle('btn-active', state.linksDrawerOpen && total > 0);
+  elThreadLinksPanel.classList.toggle('open', state.linksDrawerOpen && total > 0);
+
+  if (!state.linksDrawerOpen || total === 0) {
+    elThreadLinksPanel.innerHTML = '';
+    return;
+  }
+
+  const hostId = state.detail?.thread?.hostId || 'local';
+  const html = [];
+
+  if (threads.length > 0) {
+    const chips = threads.map((t) => {
+      const cached = resolveCachedThread(t.source, t.threadId, hostId);
+      const label = cached?.title || t.label || t.threadId.slice(0, 8);
+      return `<button type="button" class="md-link-pill md-thread-pill" data-link-kind="thread" data-thread-source="${escapeHtml(t.source)}" data-thread-id="${escapeHtml(t.threadId)}" title="跳转到关联对话: ${escapeHtml(label)}">${escapeHtml(label)}</button>`;
+    });
+    html.push(`<div><div class="links-group-title">关联对话 (${threads.length})</div><div class="links-chip-wrap">${chips.join('')}</div></div>`);
+  }
+
+  if (files.length > 0) {
+    const chips = files.map((f) => {
+      const lineText = f.startLine ? (f.endLine && f.endLine !== f.startLine ? `L${f.startLine}-${f.endLine}` : `L${f.startLine}`) : '';
+      const badge = lineText ? `<span class="md-line-badge">${escapeHtml(lineText)}</span>` : '';
+      const targetWithAnchor = f.startLine
+        ? `${f.path}#L${f.startLine}${f.endLine && f.endLine !== f.startLine ? `-L${f.endLine}` : ''}`
+        : f.path;
+      return `<button type="button" class="md-link-pill md-file-pill" data-link-kind="file" data-link-target="${escapeHtml(targetWithAnchor)}" data-link-path="${escapeHtml(f.path)}" data-link-uri="${escapeHtml(f.fileUri || '')}" data-link-line="${f.startLine || ''}" data-link-end-line="${f.endLine || ''}" title="${escapeHtml(f.path)}"><span class="md-pill-label">${escapeHtml(f.label || f.basename)}</span>${badge}</button>`;
+    });
+    html.push(`<div><div class="links-group-title">附带文件 / 目录 (${files.length})</div><div class="links-chip-wrap">${chips.join('')}</div></div>`);
+  }
+
+  if (urls.length > 0) {
+    const chips = urls.map((u) => {
+      const shortLabel = u.label && u.label !== u.url ? u.label : u.url.replace(/^https?:\/\//i, '').slice(0, 48);
+      return `<a class="md-link-pill" href="${escapeHtml(u.url)}" data-link-kind="web" data-external-url="${escapeHtml(u.url)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(u.url)}" style="text-decoration:none"><span class="md-pill-label">${escapeHtml(shortLabel)}</span><span class="md-ext-arrow">↗</span></a>`;
+    });
+    html.push(`<div><div class="links-group-title">外部网页 (${urls.length})</div><div class="links-chip-wrap">${chips.join('')}</div></div>`);
+  }
+
+  elThreadLinksPanel.innerHTML = html.join('');
 }
 
 function renderDetail() {
@@ -929,6 +1030,9 @@ function renderDetail() {
     elWorkspace.classList.remove('viewing-detail');
     elDetailEmpty.style.display = 'flex';
     elDetailContent.style.display = 'none';
+    elThreadNavBackBtn.classList.remove('show');
+    elLinksToggleBtn.style.display = 'none';
+    elThreadLinksPanel.classList.remove('open');
     return;
   }
 
@@ -936,11 +1040,18 @@ function renderDetail() {
   elDetailEmpty.style.display = 'none';
   elDetailContent.style.display = 'flex';
   elChatInner.classList.toggle('select-mode', state.selectMode);
+  elThreadNavBackBtn.classList.toggle('show', state.threadHistory.length > 0);
+  if (state.threadHistory.length > 0) {
+    const prev = state.threadHistory[state.threadHistory.length - 1];
+    elThreadNavBackBtn.title = `返回上一条对话：${prev.title || prev.id}`;
+  }
 
   if (state.loadingDetail || !state.detail) {
     elDetailSourceTag.textContent = '';
     elDetailTitle.textContent = '正在读取对话…';
     elDetailMeta.textContent = '';
+    elLinksToggleBtn.style.display = 'none';
+    elThreadLinksPanel.classList.remove('open');
     elChatInner.innerHTML = '<div class="empty-state"><div class="empty-sub">正在加载对话记录…</div></div>';
     updateDetailButtons();
     return;
@@ -960,7 +1071,14 @@ function renderDetail() {
   ].filter(Boolean).join(' · ');
 
   elCommentaryToggle.checked = state.includeCommentary;
+  renderThreadLinksPanel();
   elChatInner.innerHTML = '';
+
+  const mdOptions = {
+    projectPath: thread.projectPath || '',
+    threadCwd: thread.threadCwd || thread.projectPath || '',
+    resolveThreadTitle: (src, tid) => resolveCachedThread(src, tid, thread.hostId || 'local')?.title || '',
+  };
 
   if (!turns || turns.length === 0) {
     const empty = document.createElement('div');
@@ -1010,12 +1128,12 @@ function renderDetail() {
     if (turn.role === 'user') {
       const bubble = document.createElement('div');
       bubble.className = 'msg-user-bubble';
-      bubble.innerHTML = renderMarkdown(turn.text || '');
+      bubble.innerHTML = renderMarkdown(turn.text || '', mdOptions);
       block.appendChild(bubble);
     } else {
       const body = document.createElement('div');
       body.className = 'msg-assistant-body';
-      body.innerHTML = renderMarkdown(turn.text || '');
+      body.innerHTML = renderMarkdown(turn.text || '', mdOptions);
       block.appendChild(body);
 
       if (state.includeCommentary && Array.isArray(turn.toolsUsed) && turn.toolsUsed.length > 0) {
@@ -1099,10 +1217,16 @@ async function fetchList({ deepSearch = false, persist = false } = {}) {
   }
 }
 
-async function openThread(thread) {
-  state.selectedUid = thread.uid;
+async function openThread(thread, { preserveHistory = false } = {}) {
+  if (!preserveHistory) {
+    state.threadHistory = [];
+  }
+  const hostId = thread.hostId || 'local';
+  const uid = thread.uid || (hostId !== 'local' ? `ssh:${hostId}:${thread.source || 'agy'}:${thread.id}` : `${thread.source || 'agy'}:${thread.id}`);
+  state.selectedUid = uid;
   state.checkedTurns.clear();
   state.selectMode = false;
+  state.linksDrawerOpen = false;
   state.loadingDetail = true;
   state.detail = null;
   renderTree();
@@ -1110,8 +1234,8 @@ async function openThread(thread) {
 
   try {
     const res = await callTool('app_read_thread', {
-      hostId: thread.hostId || 'local',
-      source: thread.source,
+      hostId,
+      source: thread.source || undefined,
       id: thread.id,
       includeCommentary: state.includeCommentary,
       mode: 'full',
@@ -1119,6 +1243,10 @@ async function openThread(thread) {
     });
     state.loadingDetail = false;
     state.detail = res.structuredContent;
+    if (state.detail?.thread?.uid) {
+      state.selectedUid = state.detail.thread.uid;
+    }
+    renderTree();
     renderDetail();
   } catch (err) {
     state.loadingDetail = false;
@@ -1126,8 +1254,473 @@ async function openThread(thread) {
   }
 }
 
-// Delegated clicks inside rendered Markdown
-elChatInner.addEventListener('click', async (ev) => {
+async function openLinkedThread(source, threadId) {
+  const curThread = state.detail?.thread;
+  const hostId = curThread?.hostId || 'local';
+  const hostLabel = curThread?.hostLabel || '本机';
+  if (curThread && (curThread.id !== threadId || (source && curThread.source !== source))) {
+    state.threadHistory.push({
+      uid: curThread.uid,
+      hostId,
+      hostLabel,
+      source: curThread.source,
+      id: curThread.id,
+      title: curThread.title,
+    });
+    if (state.threadHistory.length > 20) state.threadHistory.shift();
+  }
+  const cached = resolveCachedThread(source, threadId, hostId);
+  await openThread(
+    cached || {
+      hostId,
+      hostLabel,
+      source: source || undefined,
+      id: threadId,
+    },
+    { preserveHistory: true }
+  );
+}
+
+async function navigateBackThread() {
+  if (!state.threadHistory.length) return;
+  const prev = state.threadHistory.pop();
+  await openThread(prev, { preserveHistory: true });
+}
+
+async function openExternalUrl(url) {
+  if (!url) return;
+  // 1. Standard MCP Apps openLink (works in AGY aux_pane & global, and spec-compliant hosts)
+  if (state.capabilities.openLinks) {
+    try {
+      const res = await mcpApp.openLink({ url });
+      if (!res?.isError) return;
+    } catch {
+      // fall through
+    }
+  }
+  // 2. Codex Desktop host API
+  if (window.openai?.openExternal) {
+    try {
+      await window.openai.openExternal({ href: url });
+      return;
+    } catch {
+      // fall through
+    }
+  }
+  // 3. Local workstation OS browser opener (never run on headless remote --local-only servers)
+  if (!state.localOnly) {
+    try {
+      await callTool('app_open_local_target', { mode: 'url', target: url });
+      showToast('已在默认浏览器打开链接');
+      return;
+    } catch {
+      // fall through
+    }
+  }
+  // 4. Fallback: try window.open and copy URL so the user is never stuck
+  try {
+    window.open(url, '_blank', 'noopener,noreferrer');
+  } catch {}
+  const ok = await copyToClipboard(url);
+  showToast(ok ? '已复制链接到剪贴板' : '当前宿主不支持直接跳转该链接');
+}
+
+async function openFileInAgySidePane(fileUri) {
+  if (!fileUri) return false;
+  try {
+    const res = await mcpApp.request(
+      {
+        method: 'com.google.antigravity/toggle-aux-pane',
+        params: { tabType: 'fileView', uri: fileUri },
+      },
+      ToggleAuxPaneResultSchema
+    );
+    if (res?.isError) {
+      showToast('当前视图无 AGY 侧栏，已保留内置预览');
+      return false;
+    }
+    showToast('已在 AGY 侧边栏打开');
+    return true;
+  } catch {
+    showToast('当前宿主不支持 AGY 侧栏打开，请使用内置预览或系统打开');
+    return false;
+  }
+}
+
+function closeFileModal() {
+  state.fileModal.open = false;
+  state.fileModal.loading = false;
+  state.fileModal.error = '';
+  state.fileModal.data = null;
+  state.fileModal.history = [];
+  renderFileModal();
+}
+
+async function openLinkedFile(opts = {}) {
+  const fm = state.fileModal;
+  const curThread = state.detail?.thread;
+  const hostId = opts.hostId || (fm.open ? fm.hostId : curThread?.hostId) || 'local';
+  const hostLabel = opts.hostLabel || (fm.open ? fm.hostLabel : curThread?.hostLabel) || '本机';
+  const threadId = opts.threadId ?? (fm.open ? fm.threadId : curThread?.uid) ?? '';
+
+  if (opts.pushHistory !== false && fm.open && fm.data?.path && fm.data.path !== opts.target) {
+    fm.history.push({
+      target: fm.data.path,
+      hostId: fm.hostId,
+      hostLabel: fm.hostLabel,
+      threadId: fm.threadId,
+      baseDir: fm.data.dirPath || '',
+      startLine: fm.data.startLine || undefined,
+      page: fm.data.page || undefined,
+    });
+    if (fm.history.length > 20) fm.history.shift();
+  } else if (!fm.open) {
+    fm.history = [];
+  }
+
+  fm.open = true;
+  fm.loading = true;
+  fm.error = '';
+  fm.hostId = hostId;
+  fm.hostLabel = hostLabel;
+  fm.threadId = threadId;
+  fm.mdAsSource = typeof opts.mdAsSource === 'boolean' ? opts.mdAsSource : false;
+  renderFileModal();
+
+  try {
+    const res = await callTool('app_read_linked_file', {
+      hostId,
+      threadId: threadId || undefined,
+      target: opts.target,
+      baseDir: opts.baseDir || undefined,
+      startLine: opts.startLine || undefined,
+      endLine: opts.endLine || undefined,
+      page: opts.page || undefined,
+      renderImage: Boolean(opts.renderImage),
+      maxChars: opts.maxChars || 32000,
+    });
+    fm.loading = false;
+    fm.data = res.structuredContent;
+    if (typeof opts.mdAsSource !== 'boolean' && fm.data?.kind === 'markdown' && fm.data?.highlightStartLine) {
+      fm.mdAsSource = true;
+    }
+    fm.error = '';
+    renderFileModal();
+  } catch (err) {
+    fm.loading = false;
+    fm.data = null;
+    fm.error = String(err?.message || err);
+    renderFileModal();
+  }
+}
+
+async function navigateBackFile() {
+  const fm = state.fileModal;
+  if (!fm.history.length) return;
+  const prev = fm.history.pop();
+  await openLinkedFile({ ...prev, pushHistory: false });
+}
+
+async function attachLinkedFileToContext(fileData) {
+  if (!fileData || !state.capabilities.updateModelContext) return;
+  const uid = `file:${fileData.hostId || 'local'}:${fileData.path}`;
+  const item = {
+    uid,
+    source: 'file',
+    id: fileData.path,
+    title: fileData.basename || fileData.path,
+    turnsLabel: fileData.hostId && fileData.hostId !== 'local' ? fileData.hostLabel : '文件',
+    citationText: fileData.formattedForAgent || `[跨对话附带文件]\n路径: ${fileData.path}\n\n${fileData.content || ''}`,
+  };
+  const idx = state.attached.findIndex((x) => x.uid === uid);
+  if (idx >= 0) state.attached[idx] = item;
+  else state.attached.push(item);
+
+  try {
+    await syncModelContext();
+    renderTray();
+    showToast(`已挂载文件「${item.title}」到当前对话`);
+  } catch (err) {
+    showToast('挂载失败: ' + (err?.message || err));
+  }
+}
+
+function renderFileModal() {
+  const fm = state.fileModal;
+  elFileOverlay.classList.toggle('open', fm.open);
+  if (!fm.open) return;
+
+  elFileBackBtn.classList.toggle('show', fm.history.length > 0);
+  const isRemote = fm.hostId && fm.hostId !== 'local';
+  elFileHostPill.textContent = isRemote ? `🌐 ${fm.hostLabel}` : '本机';
+  elFileHostPill.classList.toggle('remote', Boolean(isRemote));
+
+  if (fm.loading) {
+    elFileName.textContent = '正在读取附带文件…';
+    elFilePath.textContent = '';
+    elFileActions.innerHTML = '';
+    elFileBody.innerHTML = '<div class="empty-state"><div class="empty-sub">正在只读拉取文件内容…</div></div>';
+    return;
+  }
+
+  if (fm.error || !fm.data) {
+    elFileName.textContent = '无法读取文件';
+    elFilePath.textContent = '';
+    elFileActions.innerHTML = '';
+    elFileBody.innerHTML = `<div class="empty-state"><div class="empty-title">读取失败</div><div class="empty-sub">${escapeHtml(fm.error || '未知错误')}</div></div>`;
+    return;
+  }
+
+  const d = fm.data;
+  const isLocalFile = !d.hostId || d.hostId === 'local';
+  const hostArg = !isLocalFile ? `host="${d.hostLabel || d.hostId}", ` : '';
+  elFileName.textContent = d.basename || d.path;
+  elFilePath.textContent = [
+    d.path,
+    d.size ? formatFileSize(d.size) : '',
+    d.totalLines ? `共 ${d.totalLines} 行` : '',
+    d.totalPages ? `共 ${d.totalPages} 页` : '',
+  ].filter(Boolean).join(' · ');
+  elFilePath.title = d.path;
+
+  // Build action toolbar
+  elFileActions.innerHTML = '';
+  const addBtn = (label, cls, onClick, title = '') => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'btn ' + cls;
+    b.textContent = label;
+    if (title) b.title = title;
+    b.addEventListener('click', onClick);
+    elFileActions.appendChild(b);
+    return b;
+  };
+
+  if (isLocalFile && d.fileUri && d.kind !== 'directory') {
+    addBtn('在 AGY 侧栏打开', 'btn-primary', () => openFileInAgySidePane(d.fileUri), '通过 AGY fileView 在侧边栏独立标签页打开');
+  }
+
+  if (!state.localOnly && isLocalFile && d.kind !== 'directory') {
+    addBtn('系统打开', '', async () => {
+      try {
+        await callTool('app_open_local_target', { mode: 'open', target: d.path });
+        showToast('已调用系统默认程序打开');
+      } catch (err) {
+        showToast(String(err?.message || err));
+      }
+    }, '使用系统默认阅读器打开文档/PDF/图片');
+  }
+
+  if (!state.localOnly && isLocalFile) {
+    addBtn('显示位置', '', async () => {
+      try {
+        await callTool('app_open_local_target', { mode: 'reveal', target: d.path });
+      } catch (err) {
+        showToast(String(err?.message || err));
+      }
+    }, '在文件资源管理器中定位');
+  }
+
+  if (state.capabilities.updateModelContext) {
+    addBtn('+ 引用到对话', isLocalFile ? '' : 'btn-primary', () => attachLinkedFileToContext(d), '将此文件内容挂载到下一条消息上下文');
+  }
+
+  addBtn('复制路径', '', async () => {
+    const ok = await copyToClipboard(d.path);
+    showToast(ok ? '已复制路径' : '复制失败');
+  });
+
+  addBtn('复制读取指令', '', async () => {
+    const lineArg = d.highlightStartLine ? `, startLine=${d.highlightStartLine}` : '';
+    const cmd = `请调用 cross_threads 的 read_linked_file(${hostArg}target=${JSON.stringify(d.path)}${lineArg}) 读取该附带文件并结合上下文分析：`;
+    const ok = await copyToClipboard(cmd);
+    showToast(ok ? '已复制 Agent 文件读取指令' : '复制失败');
+  }, '复制单行 read_linked_file MCP 指令供 Agent 追踪访问');
+
+  if (d.kind === 'markdown') {
+    const toggleBtn = addBtn(fm.mdAsSource ? '切换渲染视图' : '查看源码', '', () => {
+      fm.mdAsSource = !fm.mdAsSource;
+      renderFileModal();
+    });
+    toggleBtn.style.marginLeft = 'auto';
+  }
+
+  // Render body by file kind
+  elFileBody.innerHTML = '';
+
+  if (d.kind === 'directory') {
+    const list = document.createElement('div');
+    list.className = 'dir-list';
+    const parent = getPathDirname(d.path);
+    if (parent && parent !== d.path) {
+      const up = document.createElement('button');
+      up.type = 'button';
+      up.className = 'dir-row';
+      up.innerHTML = `<span>⬆️</span><span class="dir-row-name">.. (上级目录)</span><span class="dir-row-size">${escapeHtml(parent)}</span>`;
+      up.addEventListener('click', () => openLinkedFile({ target: parent, hostId: fm.hostId, hostLabel: fm.hostLabel }));
+      list.appendChild(up);
+    }
+    for (const ent of d.entries || []) {
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'dir-row';
+      const icon = ent.kind === 'dir' ? '📁' : (ent.ext === '.pdf' ? '📕' : '📄');
+      row.innerHTML = `<span>${icon}</span><span class="dir-row-name">${escapeHtml(ent.name)}</span><span class="dir-row-size">${ent.kind === 'dir' ? '目录' : formatFileSize(ent.size)}</span>`;
+      row.addEventListener('click', () => openLinkedFile({ target: ent.path, hostId: fm.hostId, hostLabel: fm.hostLabel }));
+      list.appendChild(row);
+    }
+    elFileBody.appendChild(list);
+    return;
+  }
+
+  if (d.kind === 'image') {
+    if (d.imageDataUrl) {
+      elFileBody.innerHTML = `<div class="file-img-wrap"><img src="${escapeHtml(d.imageDataUrl)}" alt="${escapeHtml(d.basename)}" /></div>`;
+    } else {
+      elFileBody.innerHTML = `<div class="empty-state"><div class="empty-title">图片体积较大 (${formatFileSize(d.size)})</div><div class="empty-sub">超出内联预览上限（2 MB），请点击上方「在 AGY 侧栏打开」或「系统打开」查看原图。</div></div>`;
+    }
+    return;
+  }
+
+  if (d.kind === 'pdf') {
+    const curPage = d.page || 1;
+    const totalPages = d.totalPages || null;
+    const pager = document.createElement('div');
+    pager.className = 'file-pager';
+    pager.style.paddingTop = '0';
+    pager.style.paddingBottom = '10px';
+
+    if (curPage > 1) {
+      const prevBtn = document.createElement('button');
+      prevBtn.type = 'button';
+      prevBtn.className = 'btn';
+      prevBtn.textContent = '← 上一页';
+      prevBtn.addEventListener('click', () =>
+        openLinkedFile({ target: d.path, hostId: fm.hostId, hostLabel: fm.hostLabel, page: curPage - 1, renderImage: Boolean(d.imageDataUrl), pushHistory: false })
+      );
+      pager.appendChild(prevBtn);
+    }
+
+    const pageInfo = document.createElement('span');
+    pageInfo.textContent = totalPages ? `第 ${curPage} / ${totalPages} 页` : `第 ${curPage} 页`;
+    pager.appendChild(pageInfo);
+
+    if (!totalPages || curPage < totalPages) {
+      const nextBtn = document.createElement('button');
+      nextBtn.type = 'button';
+      nextBtn.className = 'btn';
+      nextBtn.textContent = '下一页 →';
+      nextBtn.addEventListener('click', () =>
+        openLinkedFile({ target: d.path, hostId: fm.hostId, hostLabel: fm.hostLabel, page: curPage + 1, renderImage: Boolean(d.imageDataUrl), pushHistory: false })
+      );
+      pager.appendChild(nextBtn);
+    }
+
+    if (!d.imageDataUrl) {
+      const renderBtn = document.createElement('button');
+      renderBtn.type = 'button';
+      renderBtn.className = 'btn';
+      renderBtn.textContent = '🖼️ 渲染页面图像';
+      renderBtn.addEventListener('click', () =>
+        openLinkedFile({ target: d.path, hostId: fm.hostId, hostLabel: fm.hostLabel, page: curPage, renderImage: true, pushHistory: false })
+      );
+      pager.appendChild(renderBtn);
+    }
+    elFileBody.appendChild(pager);
+
+    if (d.imageDataUrl) {
+      const imgWrap = document.createElement('div');
+      imgWrap.className = 'file-img-wrap';
+      imgWrap.innerHTML = `<img src="${escapeHtml(d.imageDataUrl)}" alt="Page ${curPage}" />`;
+      elFileBody.appendChild(imgWrap);
+    }
+
+    if (d.content) {
+      const pre = document.createElement('pre');
+      pre.className = 'pdf-text-pre';
+      pre.textContent = d.content;
+      elFileBody.appendChild(pre);
+    } else if (!d.imageDataUrl) {
+      const note = document.createElement('div');
+      note.className = 'empty-state';
+      note.innerHTML = '<div class="empty-title">未提取到 PDF 文本</div><div class="empty-sub">当前主机未安装 PDF 解析器（PyMuPDF / pypdf / pdftotext），或该 PDF 为纯图像。本地 PDF 可直接点击上方「在 AGY 侧栏打开」或「系统打开」。</div>';
+      elFileBody.appendChild(note);
+    }
+    return;
+  }
+
+  if (d.kind === 'binary') {
+    elFileBody.innerHTML = `<div class="empty-state"><div class="empty-title">二进制文件 (${escapeHtml(d.ext || 'binary')} · ${formatFileSize(d.size)})</div><div class="empty-sub">无法以纯文本预览。本机文件可点击上方「显示位置」或「复制路径」。</div></div>`;
+    return;
+  }
+
+  // Markdown rendered mode
+  if (d.kind === 'markdown' && !fm.mdAsSource) {
+    const mdDiv = document.createElement('div');
+    mdDiv.className = 'file-md-body';
+    mdDiv.innerHTML = renderMarkdown(d.content || '', {
+      baseDir: d.dirPath || '',
+      projectPath: d.dirPath || '',
+      resolveThreadTitle: (src, tid) => resolveCachedThread(src, tid, fm.hostId || 'local')?.title || '',
+    });
+    elFileBody.appendChild(mdDiv);
+  } else {
+    // Line-numbered text / code view
+    const lines = String(d.content || '').split('\n');
+    const startLn = d.startLine || 1;
+    const hlStart = d.highlightStartLine || 0;
+    const hlEnd = d.highlightEndLine || hlStart;
+    const rowsHtml = lines.map((lineText, idx) => {
+      const ln = startLn + idx;
+      const isHl = hlStart > 0 && ln >= hlStart && ln <= hlEnd;
+      return `<tr class="code-row${isHl ? ' is-highlight' : ''}" data-ln="${ln}"><td class="code-ln">${ln}</td><td class="code-txt">${escapeHtml(lineText)}</td></tr>`;
+    }).join('');
+    const table = document.createElement('table');
+    table.className = 'code-table';
+    table.innerHTML = `<tbody>${rowsHtml}</tbody>`;
+    elFileBody.appendChild(table);
+
+    if (hlStart > 0) {
+      const targetRow = table.querySelector(`tr[data-ln="${hlStart}"]`);
+      if (targetRow) {
+        requestAnimationFrame(() => targetRow.scrollIntoView({ block: 'center' }));
+      }
+    }
+  }
+
+  // Pagination controls for long text/markdown files
+  if ((d.startLine && d.startLine > 1) || (d.truncated && d.nextStartLine)) {
+    const pager = document.createElement('div');
+    pager.className = 'file-pager';
+    if (d.startLine > 1) {
+      const prevStart = Math.max(1, d.startLine - 200);
+      const prevBtn = document.createElement('button');
+      prevBtn.type = 'button';
+      prevBtn.className = 'btn';
+      prevBtn.textContent = `↑ 查看前文 (从 L${prevStart})`;
+      prevBtn.addEventListener('click', () =>
+        openLinkedFile({ target: d.path, hostId: fm.hostId, hostLabel: fm.hostLabel, startLine: prevStart, mdAsSource: fm.mdAsSource, pushHistory: false })
+      );
+      pager.appendChild(prevBtn);
+    }
+    const info = document.createElement('span');
+    info.textContent = `当前显示 L${d.startLine}-L${d.endLine} / 共 ${d.totalLines} 行`;
+    pager.appendChild(info);
+    if (d.truncated && d.nextStartLine) {
+      const nextBtn = document.createElement('button');
+      nextBtn.type = 'button';
+      nextBtn.className = 'btn';
+      nextBtn.textContent = `↓ 加载后续 (从 L${d.nextStartLine})`;
+      nextBtn.addEventListener('click', () =>
+        openLinkedFile({ target: d.path, hostId: fm.hostId, hostLabel: fm.hostLabel, startLine: d.nextStartLine, mdAsSource: fm.mdAsSource, pushHistory: false })
+      );
+      pager.appendChild(nextBtn);
+    }
+    elFileBody.appendChild(pager);
+  }
+}
+
+async function handleRichLinkClick(ev, { baseDir = '' } = {}) {
   const copyBtn = ev.target.closest('.md-copy-code');
   if (copyBtn) {
     ev.stopPropagation();
@@ -1135,18 +1728,59 @@ elChatInner.addEventListener('click', async (ev) => {
     showToast(ok ? '已复制代码' : '复制失败');
     return;
   }
-  const link = ev.target.closest('a[data-external-url]');
-  if (link && state.capabilities.openLinks) {
+
+  const copyPill = ev.target.closest('[data-link-kind="copy"]');
+  if (copyPill) {
     ev.preventDefault();
     ev.stopPropagation();
-    mcpApp.openLink({ url: link.dataset.externalUrl }).catch(() => {});
+    const txt = copyPill.dataset.copyText || '';
+    const ok = await copyToClipboard(txt);
+    showToast(ok ? `已复制 ${txt}` : '复制失败');
+    return;
   }
-});
+
+  const threadBtn = ev.target.closest('[data-link-kind="thread"]');
+  if (threadBtn) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    if (state.fileModal.open) closeFileModal();
+    await openLinkedThread(threadBtn.dataset.threadSource || '', threadBtn.dataset.threadId || '');
+    return;
+  }
+
+  const fileBtn = ev.target.closest('[data-link-kind="file"]');
+  if (fileBtn) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    const target = fileBtn.dataset.linkTarget || fileBtn.dataset.linkPath || '';
+    await openLinkedFile({
+      target,
+      baseDir: baseDir || state.detail?.thread?.threadCwd || state.detail?.thread?.projectPath || '',
+    });
+    return;
+  }
+
+  const webLink = ev.target.closest('a[data-external-url]');
+  if (webLink) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    await openExternalUrl(webLink.dataset.externalUrl);
+  }
+}
+
+// Delegated clicks inside rendered Markdown, Links Drawer, and File Preview Modal
+elChatInner.addEventListener('click', (ev) => handleRichLinkClick(ev));
+elThreadLinksPanel.addEventListener('click', (ev) => handleRichLinkClick(ev));
+elFileBody.addEventListener('click', (ev) =>
+  handleRichLinkClick(ev, { baseDir: state.fileModal.data?.dirPath || '' })
+);
 
 // Keyboard shortcuts
 document.addEventListener('keydown', (ev) => {
   if (ev.key === 'Escape') {
-    if (state.hostsModalOpen) {
+    if (state.fileModal.open) {
+      closeFileModal();
+    } else if (state.hostsModalOpen) {
       state.hostsModalOpen = false;
       renderHostsModal();
     } else if (state.selectedUid) {
@@ -1156,6 +1790,16 @@ document.addEventListener('keydown', (ev) => {
 });
 
 // Controls
+elThreadNavBackBtn.addEventListener('click', navigateBackThread);
+elLinksToggleBtn.addEventListener('click', () => {
+  state.linksDrawerOpen = !state.linksDrawerOpen;
+  renderThreadLinksPanel();
+});
+elFileBackBtn.addEventListener('click', navigateBackFile);
+elCloseFileBtn.addEventListener('click', closeFileModal);
+elFileOverlay.addEventListener('click', (ev) => {
+  if (ev.target === elFileOverlay) closeFileModal();
+});
 elSourceFilter.addEventListener('click', (ev) => {
   const btn = ev.target.closest('.seg-pill');
   if (!btn) return;
@@ -1229,7 +1873,7 @@ elSelectModeBtn.addEventListener('click', () => {
 elCommentaryToggle.addEventListener('change', () => {
   state.includeCommentary = elCommentaryToggle.checked;
   persistPrefs();
-  if (state.detail?.thread) openThread(state.detail.thread);
+  if (state.detail?.thread) openThread(state.detail.thread, { preserveHistory: true });
 });
 
 elAttachBtn.addEventListener('click', async () => {

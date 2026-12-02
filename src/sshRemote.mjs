@@ -1,6 +1,8 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { resolveTargetFilePath } from './fileReader.mjs';
+import { extractThreadLinks } from './links.mjs';
 import { REMOTE_AGENT_PY } from './remoteAgentPy.mjs';
 import { assertValidSshTarget, loadHostCache, loadHostRegistry, saveHostCache, upsertManagedHost } from './sshHosts.mjs';
 import { formatThreadCitation } from './unifiedIndex.mjs';
@@ -233,19 +235,23 @@ export async function readRemoteThread(host, params = {}) {
   }
 
   const hostLabel = host.label || host.sshAlias;
+  const resolvedSource = raw.thread?.source || params.source || 'agy';
   const threadMeta = {
     ...(raw.thread || {}),
+    source: resolvedSource,
     hostId: host.id,
     hostLabel,
-    uid: `ssh:${host.id}:${params.source}:${params.id}`,
+    uid: `ssh:${host.id}:${resolvedSource}:${params.id}`,
     projectKey: `ssh:${host.id}:${raw.thread?.projectKey || '__general__'}`,
     projectName: raw.thread?.projectName || '未归属项目',
   };
 
+  const links = extractThreadLinks(selectedTurns, threadMeta);
   const formattedCitation = formatThreadCitation(threadMeta, selectedTurns, {
     mode,
     maxChars,
     totalTurns: allTurns.length,
+    links,
   });
 
   return {
@@ -253,7 +259,52 @@ export async function readRemoteThread(host, params = {}) {
     memorySummary: raw.thread?.memorySummary || '',
     totalTurns: allTurns.length,
     turns: selectedTurns,
+    links,
     formattedCitation,
+  };
+}
+
+export async function readRemoteLinkedFile(host, params = {}) {
+  const resolvedInfo = resolveTargetFilePath(params.target || params.path || '', {
+    baseDir: params.baseDir || '',
+  });
+  const raw = await runRemotePy(
+    host.sshAlias,
+    'read_file',
+    {
+      path: resolvedInfo.path,
+      baseDir: params.baseDir || '',
+      startLine: params.startLine || 0,
+      endLine: params.endLine || 0,
+      anchorStartLine: resolvedInfo.startLine,
+      anchorEndLine: resolvedInfo.endLine,
+      page: params.page || 0,
+      maxChars: params.maxChars || 24000,
+      renderImage: Boolean(params.renderImage),
+    },
+    22000
+  );
+
+  if (!raw || raw.ok === false) {
+    throw new Error(raw?.error || `无法读取远端文件: ${resolvedInfo.path}`);
+  }
+
+  const hostLabel = host.label || host.sshAlias;
+  const links = raw.kind === 'markdown'
+    ? extractThreadLinks([{ index: 0, text: raw.content || '' }], {
+        projectPath: raw.dirPath || '',
+        threadCwd: raw.dirPath || '',
+        hostId: host.id,
+        hostLabel,
+      })
+    : { files: [], threads: [], urls: [] };
+
+  return {
+    ...raw,
+    hostId: host.id,
+    hostLabel,
+    fileUri: '',
+    links,
   };
 }
 
@@ -467,7 +518,7 @@ export async function deployRemoteHost(host, { pluginRootDir, dataDir = '' }) {
     files[rel] = fs.readFileSync(abs).toString('base64');
   }
 
-  let version = '0.3.0';
+  let version = '0.4.1';
   try {
     version = JSON.parse(fs.readFileSync(path.join(pluginRootDir, 'plugin.json'), 'utf8')).version || version;
   } catch {}

@@ -7,6 +7,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { registerAppResource, registerAppTool, RESOURCE_MIME_TYPE } from '@modelcontextprotocol/ext-apps/server';
 import { z } from 'zod';
 
+import { formatLinkedFileForAgent, openLocalTarget, readLocalLinkedFile } from './fileReader.mjs';
 import { uriToLocalPath } from './paths.mjs';
 import { ensureSqliteReady } from './sqliteCompat.mjs';
 import {
@@ -17,6 +18,7 @@ import {
 } from './sshHosts.mjs';
 import {
   deployRemoteHost,
+  readRemoteLinkedFile,
   readRemoteThread,
   resolveHost,
   searchRemoteHost,
@@ -35,7 +37,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const APP_URI = 'ui://cross-threads/app.html';
-const VERSION = '0.3.0';
+const VERSION = '0.4.1';
 
 function parseCliArgs(argv) {
   const args = { dataDir: '', localOnly: false, smokeTest: false };
@@ -130,6 +132,7 @@ function compactThreadForTree(t, hostId = 'local', hostLabel = '本机') {
     projectKey: t.projectKey,
     projectName: t.projectName,
     projectPath: t.projectPath,
+    threadCwd: t.threadCwd || t.projectPath || '',
     updatedAt: t.updatedAt,
     createdAt: t.createdAt,
     archived: Boolean(t.archived),
@@ -148,9 +151,23 @@ function decorateLocalProjects(projects) {
 }
 
 function parseThreadIdentifier(args = {}) {
-  let host = args.host || '';
+  let host = args.host || args.hostId || '';
   let source = args.source || '';
   let id = String(args.id || '').trim();
+
+  // Support `conversation://<id>` (AGY native) and `thread://<source>/<id>`
+  const convMatch = id.match(/^conversation:\/\/([A-Za-z0-9._-]+)$/i);
+  if (convMatch) {
+    source = source || 'agy';
+    id = convMatch[1];
+    return { host, source, id };
+  }
+  const threadUriMatch = id.match(/^thread:\/\/(agy|codex)\/([A-Za-z0-9._-]+)$/i);
+  if (threadUriMatch) {
+    source = source || threadUriMatch[1].toLowerCase();
+    id = threadUriMatch[2];
+    return { host, source, id };
+  }
 
   // Support `ssh:<hostId>:<source>:<threadId>`
   if (id.startsWith('ssh:')) {
@@ -378,6 +395,58 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
     })
   );
 
+  async function resolveAndReadLinkedFile(args = {}) {
+    let host = (args.host || args.hostId || '').trim();
+    let baseDir = (args.baseDir || '').trim();
+
+    if (args.threadId) {
+      const parsed = parseThreadIdentifier({ id: args.threadId, host });
+      if (!host && parsed.host) host = parsed.host;
+      if (!baseDir && parsed.id) {
+        if (!localOnly && host && host !== 'local') {
+          const hostObj = resolveHost(dataDir, host, indexOptions);
+          if (hostObj) {
+            const cached = loadHostCache(dataDir, hostObj.id);
+            const found = (cached?.threads || []).find(
+              (t) => t.id === parsed.id && (!parsed.source || t.source === parsed.source)
+            );
+            if (found) baseDir = found.threadCwd || found.projectPath || '';
+          }
+        } else {
+          try {
+            const idx = buildUnifiedIndex({ ...indexOptions, includeArchived: true, includeSubagents: true });
+            const found = idx.threads.find(
+              (t) => t.id === parsed.id && (!parsed.source || t.source === parsed.source)
+            );
+            if (found) baseDir = found.threadCwd || found.projectPath || '';
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+
+    const commonParams = {
+      target: args.target || args.path || '',
+      baseDir,
+      startLine: args.startLine,
+      endLine: args.endLine,
+      page: args.page,
+      renderImage: Boolean(args.renderImage),
+      maxChars: args.maxChars || 24000,
+    };
+
+    if (!localOnly && host && host !== 'local') {
+      const hostObj = resolveHost(dataDir, host, indexOptions);
+      if (!hostObj) {
+        throw new Error(`未找到远端主机: ${host}`);
+      }
+      return await readRemoteLinkedFile(hostObj, commonParams);
+    }
+
+    return readLocalLinkedFile(commonParams);
+  }
+
   // Register dynamic thread:// resource template
   server.registerResource(
     'thread-citation',
@@ -393,6 +462,25 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
       const data = readUnifiedThread({ source, id, mode: 'full', includeCommentary: false, maxChars: 48000 }, indexOptions);
       return {
         contents: [{ uri: uri.href, mimeType: 'text/markdown', text: data.formattedCitation }],
+      };
+    }
+  );
+
+  // Register dynamic thread-file:// resource template (local or SSH linked files)
+  server.registerResource(
+    'thread-linked-file',
+    new ResourceTemplate('thread-file://{host}/{encodedPath}', { list: undefined }),
+    {
+      title: 'Conversation Linked File',
+      description: 'Read-only access to a local or SSH remote file referenced in a conversation.',
+      mimeType: 'text/plain',
+    },
+    async (uri, variables) => {
+      const host = decodeURIComponent(String(variables.host || 'local'));
+      const target = decodeURIComponent(String(variables.encodedPath || ''));
+      const data = await resolveAndReadLinkedFile({ host, target, maxChars: 48000 });
+      return {
+        contents: [{ uri: uri.href, mimeType: 'text/markdown', text: formatLinkedFileForAgent(data) }],
       };
     }
   );
@@ -615,17 +703,17 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
     }
   );
 
-  // 5. read_thread (supports local AND remote SSH threads)
+  // 5. read_thread (supports local AND remote SSH threads, plus conversation:// & thread:// URIs)
   server.registerTool(
     'read_thread',
     {
       title: 'Read Cross-Tool Conversation',
       description:
-        'Read clean user/assistant turns from a specific Antigravity or Codex conversation (local or SSH remote host) to reference prior context.',
+        'Read clean user/assistant turns and extracted actionable links from a specific Antigravity or Codex conversation (local or SSH remote host). Accepts thread IDs, "agy:<id>", "codex:<id>", "conversation://<id>", or "ssh:<hostId>:<source>:<id>".',
       inputSchema: {
         host: z.string().optional().describe('Optional SSH host alias/id/label (omit or "local" for local machine). Automatically parsed if id uses "ssh:<hostId>:<source>:<id>".'),
-        source: z.enum(['agy', 'codex']).optional().describe('Source app ("agy" or "codex").'),
-        id: z.string().min(1).describe('Conversation/thread ID, "agy:<id>", "codex:<id>", or "ssh:<hostId>:<source>:<id>".'),
+        source: z.enum(['agy', 'codex']).optional().describe('Source app ("agy" or "codex"). Auto-detected if omitted.'),
+        id: z.string().min(1).describe('Conversation/thread ID, "conversation://<id>", "agy:<id>", "codex:<id>", or "ssh:<hostId>:<source>:<id>".'),
         mode: z.enum(['digest', 'recent', 'full']).optional(),
         turnIndices: z.array(z.number().int().min(0)).optional(),
         includeCommentary: z.boolean().optional(),
@@ -642,7 +730,7 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
         }
         const data = await readRemoteThread(hostObj, {
           ...args,
-          source: parsed.source,
+          source: parsed.source || undefined,
           id: parsed.id,
           includeCommentary: args.includeCommentary ?? false,
           maxChars: args.maxChars || 24000,
@@ -653,6 +741,7 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
             thread: compactThreadForTree(data.thread, hostObj.id, hostObj.label),
             totalTurns: data.totalTurns,
             turns: data.turns,
+            links: data.links,
             formattedCitation: data.formattedCitation,
           },
         };
@@ -661,7 +750,7 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
       const data = readUnifiedThread(
         {
           ...args,
-          source: parsed.source,
+          source: parsed.source || undefined,
           id: parsed.id,
           includeCommentary: args.includeCommentary ?? false,
           maxChars: args.maxChars || 24000,
@@ -674,7 +763,53 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
           thread: compactThreadForTree(data.thread, 'local', '本机'),
           totalTurns: data.totalTurns,
           turns: data.turns,
+          links: data.links,
           formattedCitation: data.formattedCitation,
+        },
+      };
+    }
+  );
+
+  // 5b. read_linked_file (model-visible read-only follower for local & SSH remote file/PDF/image/dir links)
+  server.registerTool(
+    'read_linked_file',
+    {
+      title: 'Read File Linked in Conversation',
+      description:
+        'Follow and inspect a file, artifact, PDF, image, or directory linked inside a local or SSH remote conversation from Cross Threads. Supports file:/// URIs, Codex <path with spaces>, POSIX/Windows paths, :line / #Lstart-Lend anchors, and relative paths (when threadId or baseDir is provided). Strictly read-only with secret/private-key protection.',
+      inputSchema: {
+        target: z.string().min(1).describe('File path or link target as seen in the conversation (e.g. "file:///home/user/report.json", "<E:/dir/summary.pdf>", "/home/user/note.md:16", or relative path).'),
+        host: z.string().optional().describe('Optional host scope: "local" (default) or SSH host alias/id/label. Auto-inferred if threadId uses "ssh:<hostId>:...".'),
+        threadId: z.string().optional().describe('Optional originating thread ID (e.g. "ssh:<hostId>:codex:<id>" or "agy:<id>") to auto-infer host and resolve relative paths.'),
+        baseDir: z.string().optional().describe('Optional base directory to resolve relative links (e.g. when following links inside another markdown file).'),
+        startLine: z.number().int().min(1).optional().describe('Optional 1-based start line for text/code files.'),
+        endLine: z.number().int().min(1).optional().describe('Optional 1-based end line for text/code files.'),
+        page: z.number().int().min(1).optional().describe('Optional 1-based page number for PDF files.'),
+        renderImage: z.boolean().optional().describe('For PDF files, also render the target page as a PNG image when supported.'),
+        maxChars: z.number().int().min(1000).max(100000).optional().describe('Maximum characters to return (default 24000).'),
+      },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    },
+    async (args) => {
+      const data = await resolveAndReadLinkedFile(args);
+      const text = formatLinkedFileForAgent(data);
+      const content = [{ type: 'text', text }];
+
+      if (data.imageBase64 && Buffer.byteLength(data.imageBase64, 'base64') <= 1_500_000) {
+        content.push({
+          type: 'image',
+          data: data.imageBase64,
+          mimeType: data.kind === 'pdf' ? 'image/png' : (data.mimeType || 'image/png'),
+        });
+      }
+
+      // Omit duplicate raw base64/dataUrl from model structuredContent to keep trajectory well under 1 MiB
+      const { imageBase64, imageDataUrl, ...compactMeta } = data;
+      return {
+        content,
+        structuredContent: {
+          ...compactMeta,
+          hasInlineImage: Boolean(imageBase64),
         },
       };
     }
@@ -806,7 +941,7 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
       description: 'Internal UI tool to inspect turns of a selected local or remote conversation.',
       inputSchema: {
         hostId: z.string().optional(),
-        source: z.enum(['agy', 'codex']),
+        source: z.enum(['agy', 'codex']).optional(),
         id: z.string().min(1),
         includeCommentary: z.boolean().optional(),
         turnIndices: z.array(z.number().int().min(0)).optional(),
@@ -816,11 +951,14 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
       _meta: { ui: { visibility: ['app'] } },
     },
     async (args) => {
-      if (!localOnly && args.hostId && args.hostId !== 'local') {
-        const hostObj = resolveHost(dataDir, args.hostId, indexOptions);
-        if (!hostObj) throw new Error(`未找到远端主机: ${args.hostId}`);
+      const parsed = parseThreadIdentifier(args);
+      if (!localOnly && parsed.host && parsed.host !== 'local') {
+        const hostObj = resolveHost(dataDir, parsed.host, indexOptions);
+        if (!hostObj) throw new Error(`未找到远端主机: ${parsed.host}`);
         const data = await readRemoteThread(hostObj, {
           ...args,
+          source: parsed.source || undefined,
+          id: parsed.id,
           includeCommentary: args.includeCommentary ?? false,
           maxChars: args.maxChars || 36000,
         });
@@ -831,6 +969,7 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
             memorySummary: data.memorySummary || '',
             totalTurns: data.totalTurns,
             turns: data.turns,
+            links: data.links,
             formattedCitation: data.formattedCitation,
           },
         };
@@ -839,6 +978,8 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
       const data = readUnifiedThread(
         {
           ...args,
+          source: parsed.source || undefined,
+          id: parsed.id,
           includeCommentary: args.includeCommentary ?? false,
           maxChars: args.maxChars || 36000,
         },
@@ -851,8 +992,59 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
           memorySummary: data.thread.memorySummary || '',
           totalTurns: data.totalTurns,
           turns: data.turns,
+          links: data.links,
           formattedCitation: data.formattedCitation,
         },
+      };
+    }
+  );
+
+  server.registerTool(
+    'app_read_linked_file',
+    {
+      title: 'App Read Linked File',
+      description: 'Internal UI tool to preview a local or SSH remote file/directory/PDF/image linked in a conversation.',
+      inputSchema: {
+        hostId: z.string().optional(),
+        threadId: z.string().optional(),
+        target: z.string().min(1),
+        baseDir: z.string().optional(),
+        startLine: z.number().int().min(1).optional(),
+        endLine: z.number().int().min(1).optional(),
+        page: z.number().int().min(1).optional(),
+        renderImage: z.boolean().optional(),
+        maxChars: z.number().int().min(1000).max(100000).optional(),
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    async (args) => {
+      const data = await resolveAndReadLinkedFile(args);
+      return {
+        content: [{ type: 'text', text: `Loaded linked ${data.kind}: ${data.path}` }],
+        structuredContent: {
+          ...data,
+          formattedForAgent: formatLinkedFileForAgent(data),
+        },
+      };
+    }
+  );
+
+  server.registerTool(
+    'app_open_local_target',
+    {
+      title: 'App Open Local Target',
+      description: 'Internal UI tool to open an http(s) URL, reveal a local file in Explorer/Finder, or open a safe non-executable local document on explicit user click.',
+      inputSchema: {
+        mode: z.enum(['url', 'open', 'reveal']),
+        target: z.string().min(1),
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    async (args) => {
+      const res = openLocalTarget(args);
+      return {
+        content: [{ type: 'text', text: `Opened (${res.mode}): ${res.target}` }],
+        structuredContent: res,
       };
     }
   );

@@ -16,7 +16,11 @@ When switching between **Antigravity 2.0** and **Codex Desktop** on the same cod
 
 - **Native Sidebar in Both Apps**: Renders natively inside Antigravity's `aux_pane` / `global` sidebar (`com.google.antigravity/ui`) **and** Codex Desktop's `...` sidebar menu (`openai/ui`) — no external web server or browser tabs required.
 - **Unified Project Tree**: Normalizes Windows (`file:///d%3A/...`, `\\?\D:\...`) and Linux POSIX (`/home/...`) paths to merge conversations from both tools under collapsible project folders, with dual-source counts.
-- **Clean Human-Readable Transcripts**: Strips system/harness XML wrappers, Guardian approval noise, and intermediate tool-call chatter by default (with an optional toggle to inspect intermediate steps), rendered with a zero-dependency, XSS-safe Markdown viewer.
+- **Clean Human-Readable Transcripts & Offline KaTeX Math**: Strips system/harness XML wrappers, Guardian approval noise, and intermediate tool-call chatter by default (with an optional toggle to inspect intermediate steps), rendered with an XSS-safe Markdown + offline KaTeX math viewer (`$...$`, `$$...$$`, `\(...\)`, `\[...\]` with embedded WOFF2 fonts and zero CDN requests).
+- **Clickable Links & Agent Link-Following (Local + SSH)**:
+  - Every link in AGY and Codex transcripts is clickable inside the sidebar: `file:///` URIs, Codex angle-bracketed paths (`<E:/dir with spaces/file.pdf>`), bare POSIX/Windows paths with `:line` / `#Lstart-Lend` anchors, `conversation://` & `::created-thread` conversation jumps (with back history), and `http(s)` web links.
+  - Built-in read-only **File Preview Modal** displays local and SSH remote text/code (with line-number highlighting), Markdown (with nested clickable links), images, directories, and PDFs (text extraction + page rendering), plus 1-click **Open in AGY Side Pane** (`toggle-aux-pane`), **Reveal / Open Locally**, and **Attach File to Context**.
+  - Agents can seamlessly follow links across workspaces and SSH hosts via `read_linked_file`, `read_thread`, and the automatic actionable link index appended to every citation.
 - **1-Click Cross-Referencing**:
   - Mount full threads, digests, or cherry-picked turns directly into the current model context (`updateModelContext`) in Antigravity.
   - Copy formatted citations or 1-line `read_thread(...)` MCP prompts to seamlessly hand off context into Codex Desktop (or let either model query the other's history automatically via MCP tools).
@@ -101,7 +105,8 @@ Click the **🌐** button in the top-right corner of the Cross Threads sidebar t
 | `list_projects` | Model | Lists unified projects across local and enabled SSH remote hosts. |
 | `list_threads` | Model | Lists conversations filtered by `host`, `project`, `source`, or `query`. |
 | `search_threads` | Model | Searches titles, summaries, and full transcripts across local and SSH remote hosts. |
-| `read_thread` | Model | Reads clean user/assistant turns and returns a formatted cross-tool citation. |
+| `read_thread` | Model | Reads clean user/assistant turns, extracted link indexes, and formatted citations (supports `conversation://` & `ssh:...`). |
+| `read_linked_file` | Model | Strictly read-only follower for local & SSH remote files, directories, images, and PDFs referenced in conversations. |
 | `manage_remote_hosts` | Model *(local only)* | Lists, adds, removes, syncs, deploys, or uninstalls SSH remote hosts. |
 
 ---
@@ -129,6 +134,8 @@ cross-threads/
 ├── src/
 │   ├── agyReader.mjs           # Read-only Antigravity project/thread/transcript indexer
 │   ├── codexReader.mjs         # Read-only Codex Desktop project/thread/history/rollout indexer
+│   ├── links.mjs               # Browser + Node link parser, normalizer & thread link extractor
+│   ├── fileReader.mjs          # Safe read-only local file/PDF/image/dir reader & local opener
 │   ├── paths.mjs               # Windows + POSIX path & file:/// URI normalizer
 │   ├── sqliteCompat.mjs        # Node 22.5+ node:sqlite / Python 3 sqlite3 read-only fallback
 │   ├── sshHosts.mjs            # ~/.ssh/config + AGY + Codex host discovery & deduplication

@@ -37,3 +37,41 @@ test('markdown renderer formats prose, file pills, tables, and escapes raw HTML 
   assert.match(html, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
   assert.match(html, /<table class="md-table">/);
 });
+
+test('markdown renderer renders inline and display LaTeX math with KaTeX while preserving code, currency, and XSS safety', () => {
+  const md = [
+    'Codex 行内公式：\\((1/2)e^{-\\lambda t}\\)，粗体内 **\\(c_0=0.90\\)**，关系 \\(\\mathbb{R}^n\\subseteq\\mathbb{C}^n\\)。',
+    '',
+    'AGY 行内公式：$F_i=c_i\\sum_jW_{ij}\\tanh(x_j)$ 与 $\\operatorname{sign}(x_i)F_i$，价格从 $5 到 $10（以及 \\$100）和 `$HOME` 不应误渲染。',
+    '',
+    '$$',
+    'M_0 = V_0 f_{\\mathcal{I}}(W_0)',
+    '$$',
+    '',
+    '\\[',
+    '\\frac{dx}{dt} = y',
+    '\\]',
+    '',
+    '| 指标 | \\(c_0=0.90\\) | 范数 $|x|$ |',
+    '| --- | --- | --- |',
+    '| 能量 | $-42$ | $P(A \\mid B)$ |',
+    '',
+    '安全拦截：$\\href{javascript:alert(1)}{click}$',
+  ].join('\n');
+
+  const html = renderMarkdown(md);
+  assert.match(html, /class="md-math-inline"/);
+  assert.match(html, /class="md-math-block"/);
+  assert.match(html, /class="katex"/);
+  assert.match(html, /class="katex-display"/);
+  assert.match(html, /<strong><span class="md-math-inline">/);
+  // Currency & code spans must remain untouched
+  assert.ok(html.includes('$5 到 $10'), 'Currency range should not trigger inline math');
+  assert.ok(html.includes('（以及 $100）'), 'Escaped dollar should render as literal $');
+  assert.match(html, /<code class="md-code">\$HOME<\/code>/);
+  // Pipe inside inline math in table should not break columns
+  assert.match(html, /<th>范数 <span class="md-math-inline">/);
+  // KaTeX trust:false blocks \href links (never emits an <a> tag or href="javascript:...")
+  assert.ok(!/<a\b/i.test(html), 'KaTeX trust:false must not emit <a> for \\href');
+  assert.ok(!html.includes('href="javascript:'), 'KaTeX must block javascript: href attribute');
+});

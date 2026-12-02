@@ -1,5 +1,6 @@
 import { readAgyProjects, readAgyThreads, readAgyTranscript } from './agyReader.mjs';
 import { readCodexProjects, readCodexThreads, readCodexTranscript } from './codexReader.mjs';
+import { extractThreadLinks, formatThreadLinksSection } from './links.mjs';
 import {
   basenamePretty,
   isCodexQuickChatPath,
@@ -247,10 +248,26 @@ export function listUnifiedThreads(params = {}, options = {}) {
 
 export function readUnifiedThread(params = {}, options = {}) {
   let { source, id } = params;
-  if (!source && typeof id === 'string' && id.includes(':')) {
-    const idx = id.indexOf(':');
-    source = id.slice(0, idx);
-    id = id.slice(idx + 1);
+  if (typeof id === 'string') {
+    const trimmed = id.trim();
+    const convMatch = trimmed.match(/^conversation:\/\/([A-Za-z0-9._-]+)$/i);
+    const threadUriMatch = trimmed.match(/^thread:\/\/(agy|codex)\/([A-Za-z0-9._-]+)$/i);
+    if (convMatch) {
+      source = source || 'agy';
+      id = convMatch[1];
+    } else if (threadUriMatch) {
+      source = source || threadUriMatch[1].toLowerCase();
+      id = threadUriMatch[2];
+    } else if (!source && trimmed.includes(':')) {
+      const idx = trimmed.indexOf(':');
+      const maybe = trimmed.slice(0, idx);
+      if (maybe === 'agy' || maybe === 'codex') {
+        source = maybe;
+        id = trimmed.slice(idx + 1);
+      }
+    } else {
+      id = trimmed;
+    }
   }
 
   const index = buildUnifiedIndex({
@@ -299,14 +316,17 @@ export function readUnifiedThread(params = {}, options = {}) {
     projectKey: GENERAL_PROJECT_KEY,
     projectName: '未知项目',
     projectPath: '',
+    threadCwd: '',
     updatedAt: 0,
     createdAt: 0,
   };
 
+  const links = extractThreadLinks(selectedTurns, threadMeta);
   const formattedCitation = formatThreadCitation(threadMeta, selectedTurns, {
     mode,
     maxChars,
     totalTurns: allTurns.length,
+    links,
   });
 
   return {
@@ -314,6 +334,7 @@ export function readUnifiedThread(params = {}, options = {}) {
     totalTurns: allTurns.length,
     turns: selectedTurns,
     filePath: transcript.filePath || '',
+    links,
     formattedCitation,
   };
 }
@@ -323,6 +344,11 @@ export function formatThreadCitation(thread, turns, options = {}) {
   const hostSuffix = thread.hostId && thread.hostId !== 'local' ? ` @ ${thread.hostLabel}` : '';
   const maxChars = options.maxChars || 16000;
   const dateStr = thread.updatedAt ? new Date(thread.updatedAt).toLocaleString('zh-CN', { hour12: false }) : '未知时间';
+
+  const links = options.links || extractThreadLinks(turns, thread);
+  const linksSection = formatThreadLinksSection(links, thread);
+  const footerReserve = linksSection ? Math.min(linksSection.length + 20, Math.floor(maxChars * 0.35)) : 0;
+  const bodyBudget = Math.max(800, maxChars - footerReserve);
 
   const headerLines = [
     `[跨工具对话引用 | ${sourceLabel}${hostSuffix}]`,
@@ -352,7 +378,7 @@ export function formatThreadCitation(thread, turns, options = {}) {
         : '';
 
     const blockHeader = `${roleLabel}${toolNote}\n`;
-    const remaining = maxChars - used - blockHeader.length - 60;
+    const remaining = bodyBudget - used - blockHeader.length - 60;
     if (remaining <= 120) {
       parts.push(`\n...(已达到 ${maxChars} 字符引用上限，可按需使用 read_thread 指定 turnIndices 读取更多轮次)`);
       break;
@@ -365,6 +391,10 @@ export function formatThreadCitation(thread, turns, options = {}) {
     const block = `${blockHeader}${body}\n`;
     parts.push(block);
     used += block.length;
+  }
+
+  if (linksSection) {
+    parts.push('', linksSection);
   }
 
   return parts.join('\n').trim();

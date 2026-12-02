@@ -58,11 +58,15 @@ jobs:
           ### Highlights / 核心亮点
           - **Native Sidebar in Both Apps**: Embeds natively in Antigravity 2.0 (\`aux_pane\` / \`global\`) and Codex Desktop (\`...\` sidebar menu via \`openai/ui\`) with zero external browser/server needed.
           - **Unified Project Tree**: Automatically merges conversations from Antigravity and Codex under collapsible project folders (supporting both Windows and Linux POSIX paths).
-          - **Clean Reading & 1-Click Referencing**: Strips system/approval/tool-chatter noise, renders XSS-safe Markdown, and supports direct context mounting (\`updateModelContext\`) or 1-line \`read_thread\` cross-references.
+          - **Clean Reading, Offline KaTeX Math & 1-Click Referencing**: Strips system/approval/tool-chatter noise, renders XSS-safe Markdown and offline KaTeX LaTeX math (\`$...$\`, \`$$...$$\`, \`\\(...\\)\`, \`\\[...\\]\` with embedded WOFF2 fonts and zero CDN requests), and supports direct context mounting (\`updateModelContext\`) or 1-line \`read_thread\` cross-references.
+          - **Clickable Links & Agent Link-Following (Local + SSH)**:
+            - Click any link inside conversations: AGY \`file:///\`, Codex \`<path with spaces>\`, POSIX/Windows paths with \`:line\` / \`#Lstart-Lend\` anchors, \`conversation://\` & \`::created-thread\` conversation jumps (with back history), and \`http(s)\` web URLs.
+            - Built-in read-only **File Preview Modal** for local and SSH remote text/code (with line highlighting), Markdown (with nested clickable links), images, directories, and PDFs (text extraction & page rendering), plus 1-click **Open in AGY Side Pane** (\`toggle-aux-pane\`), **Reveal / Open Locally**, and **Attach File to Context**.
+            - New read-only \`read_linked_file\` MCP tool, \`thread-file://\` resource template, and automatic actionable link indexes in citations let agents seamlessly follow linked files and conversations across workspaces and SSH hosts.
           - **Extensible SSH Remote Hosts (Scheme A + B)**:
             - **Scheme A**: Auto-discovers and deduplicates physical SSH hosts from \`~/.ssh/config\`, Antigravity, and Codex; syncs and reads remote conversations via a zero-dependency Python 3.6+ stdlib read-only agent with local caching.
             - **Scheme B**: 1-click remote plugin deployment (\`--local-only\`) to any Linux SSH host (compatible with Node 22.5+ \`node:sqlite\` and Node 18/20 via transparent Python \`sqlite3\` fallback).
-          - **Security Hardened**: Strictly read-only SQLite access (\`?mode=ro\`), SSH argument-injection validation (\`--\`), \`BatchMode=yes\`, \`ClearAllForwardings=yes\`, and zero telemetry.
+          - **Security Hardened**: Strictly read-only SQLite access (\`?mode=ro\`), private-key/credential file blocking in \`read_linked_file\`, SSH argument-injection validation (\`--\`), \`BatchMode=yes\`, \`ClearAllForwardings=yes\`, and zero telemetry.
 
           ### Quick Install (Prebuilt Archive / 免编译一键安装)
           1. Download \`cross-threads-${TAG}.zip\` (Windows) or \`cross-threads-${TAG}.tar.gz\` (macOS / Linux) below.

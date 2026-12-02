@@ -13,8 +13,10 @@ import re
 import shutil
 import socket
 import sqlite3
+import stat as stat_mod
 import subprocess
 import sys
+import tempfile
 import urllib.parse
 
 HOME = os.path.expanduser("~")
@@ -571,7 +573,13 @@ def extract_codex_user_blocks(content):
                 if t:
                     parts.append(t)
             elif bt in ("localImage", "input_image"):
-                parts.append("[图片附件]")
+                img_path = b.get("path") or b.get("file_path") or b.get("image_path") or ""
+                if isinstance(img_path, str) and img_path.strip():
+                    clean_p = uri_to_path(img_path.strip())
+                    name = basename_pretty(clean_p) or "图片附件"
+                    parts.append("[图片附件: " + name + "](<" + clean_p + ">)")
+                else:
+                    parts.append("[图片附件]")
     return "\n".join(parts).strip()
 
 
@@ -665,15 +673,20 @@ def read_codex_turns(tid, include_commentary=False):
 
 
 def cmd_read(args):
-    src = args.get("source")
+    src = args.get("source") or ""
     tid = args.get("id")
     inc = bool(args.get("includeCommentary"))
     idx = build_index({"includeArchived": True, "includeSubagents": True, "limit": 500, "projectLabelHints": args.get("projectLabelHints") or {}})
     meta = None
     for t in idx["threads"]:
-        if t["source"] == src and t["id"] == tid:
+        if (not src or t["source"] == src) and t["id"] == tid:
             meta = t
+            src = t["source"]
             break
+    if not src:
+        t_full = os.path.join(AGY_APP, "brain", str(tid), ".system_generated", "logs", "transcript_full.jsonl")
+        t_cmp = os.path.join(AGY_APP, "brain", str(tid), ".system_generated", "logs", "transcript.jsonl")
+        src = "agy" if (os.path.isfile(t_full) or os.path.isfile(t_cmp)) else "codex"
     turns = read_agy_turns(tid, inc) if src == "agy" else read_codex_turns(tid, inc)
     return {
         "thread": meta or {"source": src, "id": tid, "title": str(src).upper() + " " + str(tid)[:8], "projectKey": GENERAL_KEY, "projectName": "未知项目", "projectPath": "", "updatedAt": 0},
@@ -779,6 +792,405 @@ def cmd_probe():
     }
 
 
+BLOCKED_BASENAMES = set([
+    "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "id_xmss",
+    ".netrc", "_netrc", ".git-credentials", ".npmrc", ".pypirc",
+    "shadow", "gshadow", "master.passwd", "authorized_keys",
+    "credentials.json", ".env", ".env.local", ".env.production", ".env.development",
+])
+BLOCKED_EXTS = set([".pem", ".p12", ".pfx", ".jks", ".kdbx", ".ppk"])
+IMAGE_MIME_BY_EXT = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".svg": "image/svg+xml",
+    ".bmp": "image/bmp",
+}
+
+
+def assert_safe_readable_path(p):
+    norm = os.path.normpath(p)
+    lower = norm.replace("\\", "/").lower()
+    base = os.path.basename(norm).lower()
+    ext = os.path.splitext(base)[1].lower()
+    if base in BLOCKED_BASENAMES or ext in BLOCKED_EXTS:
+        raise ValueError("出于安全策略，只读链接访问已屏蔽私钥与凭据类文件: " + base)
+    if re.search(r"/\.ssh/(?!config$|known_hosts$|[^/]+\.pub$)[^/]+$", lower):
+        raise ValueError("出于安全策略，禁止通过链接工具读取 ~/.ssh 私钥文件: " + base)
+    if re.search(r"/\.aws/credentials$", lower) or "/.gnupg/" in lower:
+        raise ValueError("出于安全策略，禁止通过链接工具读取凭据目录文件: " + base)
+    if lower.startswith("/dev/") or re.match(r"^/proc/[^/]+/environ$", lower):
+        raise ValueError("出于安全策略，禁止读取系统特殊设备文件: " + norm)
+    return norm
+
+
+def sniff_binary_bytes(buf):
+    if not buf:
+        return False
+    n = min(len(buf), 4096)
+    suspicious = 0
+    for i in range(n):
+        b = buf[i] if isinstance(buf[i], int) else ord(buf[i])
+        if b == 0:
+            return True
+        if b < 7 or (14 < b < 32):
+            suspicious += 1
+    return (suspicious / float(n)) > 0.3
+
+
+def render_pdf_page_pdftoppm(pdf_path, pno):
+    ppm = shutil.which("pdftoppm")
+    if not ppm:
+        return ""
+    td = tempfile.mkdtemp(prefix="ct_pdf_")
+    try:
+        out_prefix = os.path.join(td, "page")
+        subprocess.check_call(
+            [ppm, "-png", "-r", "140", "-f", str(pno), "-l", str(pno), "-singlefile", pdf_path, out_prefix],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=12,
+        )
+        png_path = out_prefix + ".png"
+        if os.path.isfile(png_path) and os.path.getsize(png_path) <= 1800000:
+            with open(png_path, "rb") as f:
+                return base64.b64encode(f.read()).decode("ascii")
+    except Exception:
+        pass
+    finally:
+        shutil.rmtree(td, ignore_errors=True)
+    return ""
+
+
+def extract_remote_pdf(pdf_path, page_req, max_chars, render_image):
+    result = {
+        "extractor": "none",
+        "totalPages": None,
+        "page": page_req if page_req > 0 else 1,
+        "content": "",
+        "truncated": False,
+        "imageBase64": "",
+        "imageMime": "image/png",
+    }
+    try:
+        import fitz
+        doc = fitz.open(pdf_path)
+        total = len(doc)
+        result["extractor"] = "fitz"
+        result["totalPages"] = total
+        if total > 0:
+            if page_req > 0:
+                p_idx = min(max(page_req, 1), total) - 1
+                result["page"] = p_idx + 1
+                txt = (doc[p_idx].get_text("text") or "").strip()
+                if len(txt) > max_chars:
+                    txt = txt[:max_chars]
+                    result["truncated"] = True
+                result["content"] = txt
+            else:
+                parts = []
+                used = 0
+                for idx in range(total):
+                    pt = (doc[idx].get_text("text") or "").strip()
+                    hdr = "--- Page " + str(idx + 1) + "/" + str(total) + " ---\n"
+                    chunk = hdr + pt + "\n\n"
+                    if used + len(chunk) > max_chars:
+                        rem = max(0, max_chars - used)
+                        if rem > len(hdr) + 40:
+                            parts.append(chunk[:rem])
+                        result["truncated"] = True
+                        break
+                    parts.append(chunk)
+                    used += len(chunk)
+                result["content"] = "".join(parts).strip()
+            if render_image or len(result["content"]) < 80:
+                p_idx = min(max(result["page"], 1), total) - 1
+                pix = doc[p_idx].get_pixmap(dpi=140)
+                png_bytes = pix.tobytes("png")
+                if len(png_bytes) <= 1800000:
+                    result["imageBase64"] = base64.b64encode(png_bytes).decode("ascii")
+        doc.close()
+        return result
+    except Exception:
+        pass
+
+    for mod_name in ("pypdf", "PyPDF2"):
+        try:
+            mod = __import__(mod_name)
+            reader = mod.PdfReader(pdf_path)
+            total = len(reader.pages)
+            result["extractor"] = mod_name
+            result["totalPages"] = total
+            if total > 0:
+                if page_req > 0:
+                    p_idx = min(max(page_req, 1), total) - 1
+                    result["page"] = p_idx + 1
+                    txt = (reader.pages[p_idx].extract_text() or "").strip()
+                    if len(txt) > max_chars:
+                        txt = txt[:max_chars]
+                        result["truncated"] = True
+                    result["content"] = txt
+                else:
+                    parts = []
+                    used = 0
+                    for idx in range(total):
+                        pt = (reader.pages[idx].extract_text() or "").strip()
+                        hdr = "--- Page " + str(idx + 1) + "/" + str(total) + " ---\n"
+                        chunk = hdr + pt + "\n\n"
+                        if used + len(chunk) > max_chars:
+                            rem = max(0, max_chars - used)
+                            if rem > len(hdr) + 40:
+                                parts.append(chunk[:rem])
+                            result["truncated"] = True
+                            break
+                        parts.append(chunk)
+                        used += len(chunk)
+                    result["content"] = "".join(parts).strip()
+                if render_image or len(result["content"]) < 80:
+                    result["imageBase64"] = render_pdf_page_pdftoppm(pdf_path, result["page"])
+            return result
+        except Exception:
+            pass
+
+    pinfo = shutil.which("pdfinfo")
+    if pinfo:
+        try:
+            info_out = subprocess.check_output([pinfo, pdf_path], stderr=subprocess.DEVNULL, timeout=6).decode("utf-8", "replace")
+            for ln in info_out.splitlines():
+                if ln.lower().startswith("pages:"):
+                    result["totalPages"] = int(ln.split(":", 1)[1].strip())
+                    break
+        except Exception:
+            pass
+
+    p2t = shutil.which("pdftotext")
+    if p2t:
+        try:
+            cmd = [p2t]
+            if page_req > 0:
+                cmd.extend(["-f", str(page_req), "-l", str(page_req)])
+            cmd.extend([pdf_path, "-"])
+            out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL, timeout=12).decode("utf-8", "replace").strip()
+            result["extractor"] = "pdftotext"
+            if len(out) > max_chars:
+                out = out[:max_chars]
+                result["truncated"] = True
+            result["content"] = out
+        except Exception:
+            pass
+
+    if render_image or len(result["content"]) < 80:
+        b64 = render_pdf_page_pdftoppm(pdf_path, result["page"])
+        if b64:
+            result["imageBase64"] = b64
+            if result["extractor"] == "none":
+                result["extractor"] = "pdftoppm"
+    return result
+
+
+def cmd_read_file(args):
+    raw_path = (args.get("path") or "").strip()
+    base_dir = (args.get("baseDir") or "").strip()
+    if raw_path.startswith("~"):
+        raw_path = os.path.expanduser(raw_path)
+    if base_dir and not os.path.isabs(raw_path):
+        raw_path = os.path.join(base_dir, raw_path)
+    try:
+        safe_path = assert_safe_readable_path(raw_path)
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+    if not os.path.exists(safe_path):
+        return {"ok": False, "error": "远端文件或目录不存在: " + safe_path}
+
+    try:
+        st = os.stat(safe_path)
+    except Exception as e:
+        return {"ok": False, "error": "无法读取远端文件状态: " + str(e)}
+
+    ext = os.path.splitext(safe_path)[1].lower()
+    base = basename_pretty(safe_path)
+    max_chars = min(max(int(args.get("maxChars") or 24000), 1000), 100000)
+
+    if stat_mod.S_ISDIR(st.st_mode):
+        entries = []
+        try:
+            for nm in os.listdir(safe_path):
+                full = os.path.normpath(os.path.join(safe_path, nm))
+                is_dir = os.path.isdir(full)
+                sz = 0
+                if not is_dir:
+                    try:
+                        sz = os.path.getsize(full)
+                    except Exception:
+                        sz = 0
+                entries.append({
+                    "name": nm,
+                    "kind": "dir" if is_dir else "file",
+                    "size": sz,
+                    "path": full,
+                    "ext": "" if is_dir else os.path.splitext(nm)[1].lower(),
+                })
+        except Exception as e:
+            return {"ok": False, "error": "读取目录失败: " + str(e)}
+        entries.sort(key=lambda x: (0 if x["kind"] == "dir" else 1, x["name"].lower()))
+        return {
+            "ok": True,
+            "kind": "directory",
+            "path": safe_path,
+            "dirPath": safe_path,
+            "basename": base,
+            "ext": "",
+            "mimeType": "inode/directory",
+            "size": 0,
+            "mtimeMs": int(st.st_mtime * 1000),
+            "entries": entries[:200],
+            "totalEntries": len(entries),
+            "truncated": len(entries) > 200,
+        }
+
+    if not stat_mod.S_ISREG(st.st_mode):
+        return {"ok": False, "error": "目标不是常规文件或目录: " + safe_path}
+
+    dir_path = os.path.dirname(safe_path) or "/"
+
+    if ext in IMAGE_MIME_BY_EXT:
+        mime = IMAGE_MIME_BY_EXT[ext]
+        b64 = ""
+        skipped = ""
+        if st.st_size <= 2 * 1024 * 1024:
+            with open(safe_path, "rb") as f:
+                b64 = base64.b64encode(f.read()).decode("ascii")
+        else:
+            skipped = "too_large"
+        return {
+            "ok": True,
+            "kind": "image",
+            "path": safe_path,
+            "dirPath": dir_path,
+            "basename": base,
+            "ext": ext,
+            "mimeType": mime,
+            "size": st.st_size,
+            "mtimeMs": int(st.st_mtime * 1000),
+            "imageBase64": b64,
+            "imageDataUrl": ("data:" + mime + ";base64," + b64) if b64 else "",
+            "imageSkippedReason": skipped,
+        }
+
+    if ext == ".pdf":
+        page_req = int(args.get("page") or 0)
+        render_img = bool(args.get("renderImage"))
+        pdf_res = {
+            "extractor": "none",
+            "totalPages": None,
+            "page": page_req if page_req > 0 else 1,
+            "content": "",
+            "truncated": False,
+            "imageBase64": "",
+            "imageMime": "image/png",
+        }
+        if st.st_size <= 50 * 1024 * 1024:
+            pdf_res = extract_remote_pdf(safe_path, page_req, max_chars, render_img)
+        b64 = pdf_res.get("imageBase64") or ""
+        return {
+            "ok": True,
+            "kind": "pdf",
+            "path": safe_path,
+            "dirPath": dir_path,
+            "basename": base,
+            "ext": ext,
+            "mimeType": "application/pdf",
+            "size": st.st_size,
+            "mtimeMs": int(st.st_mtime * 1000),
+            "page": pdf_res.get("page") or 1,
+            "totalPages": pdf_res.get("totalPages"),
+            "extractor": pdf_res.get("extractor") or "none",
+            "content": pdf_res.get("content") or "",
+            "truncated": bool(pdf_res.get("truncated")),
+            "imageBase64": b64,
+            "imageDataUrl": ("data:" + (pdf_res.get("imageMime") or "image/png") + ";base64," + b64) if b64 else "",
+        }
+
+    with open(safe_path, "rb") as f:
+        probe = f.read(4096)
+    if sniff_binary_bytes(probe):
+        return {
+            "ok": True,
+            "kind": "binary",
+            "path": safe_path,
+            "dirPath": dir_path,
+            "basename": base,
+            "ext": ext,
+            "mimeType": "application/octet-stream",
+            "size": st.st_size,
+            "mtimeMs": int(st.st_mtime * 1000),
+        }
+
+    max_bytes = 8 * 1024 * 1024
+    file_byte_truncated = st.st_size > max_bytes
+    with open(safe_path, "rb") as f:
+        raw_bytes = f.read(max_bytes)
+    raw_text = raw_bytes.decode("utf-8", errors="replace").replace("\r\n", "\n")
+    all_lines = raw_text.split("\n")
+    total_lines = len(all_lines)
+
+    anchor_start = args.get("anchorStartLine")
+    anchor_end = args.get("anchorEndLine")
+    req_start = int(args.get("startLine") or 0)
+    req_end = int(args.get("endLine") or 0)
+
+    start_line = req_start or 1
+    end_line = req_end or total_lines
+    if not req_start and anchor_start:
+        start_line = max(1, int(anchor_start) - 25) if int(anchor_start) > 120 else 1
+    start_line = min(max(1, start_line), max(1, total_lines))
+    end_line = min(max(start_line, end_line), max(1, total_lines))
+
+    out_lines = []
+    used = 0
+    actual_end = start_line - 1
+    truncated = file_byte_truncated
+    for ln in range(start_line, end_line + 1):
+        lt = all_lines[ln - 1]
+        if out_lines and used + len(lt) + 1 > max_chars:
+            truncated = True
+            break
+        if not out_lines and len(lt) > max_chars:
+            out_lines.append(lt[:max_chars])
+            actual_end = ln
+            truncated = True
+            break
+        out_lines.append(lt)
+        used += len(lt) + 1
+        actual_end = ln
+    if actual_end < total_lines:
+        truncated = True
+
+    is_md = ext in (".md", ".markdown", ".mdx")
+    return {
+        "ok": True,
+        "kind": "markdown" if is_md else "text",
+        "path": safe_path,
+        "dirPath": dir_path,
+        "basename": base,
+        "ext": ext,
+        "mimeType": "text/markdown" if is_md else "text/plain",
+        "size": st.st_size,
+        "mtimeMs": int(st.st_mtime * 1000),
+        "content": "\n".join(out_lines),
+        "totalLines": total_lines,
+        "startLine": start_line,
+        "endLine": max(start_line, actual_end),
+        "highlightStartLine": anchor_start or (req_start or None),
+        "highlightEndLine": anchor_end or anchor_start or (req_end or req_start or None),
+        "truncated": truncated,
+        "nextStartLine": (actual_end + 1) if actual_end < total_lines else None,
+    }
+
+
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "probe"
     args = {}
@@ -795,6 +1207,8 @@ def main():
         res = cmd_read(args)
     elif cmd == "search":
         res = cmd_search(args)
+    elif cmd == "read_file":
+        res = cmd_read_file(args)
     else:
         res = {"error": "Unknown command: " + cmd}
     sys.stdout.write(json.dumps(res, ensure_ascii=False, default=str))

@@ -1,8 +1,13 @@
 /**
- * Lightweight, zero-dependency, XSS-safe Markdown renderer tailored for clean chat reading.
+ * Lightweight, XSS-safe Markdown + KaTeX math renderer tailored for clean chat reading.
  * Handles headings, bold/italic/strike, inline code, fenced code blocks (collapsible when long),
- * lists, blockquotes, horizontal rules, tables, web links, and file:/// pills.
+ * lists, blockquotes, horizontal rules, tables, inline & display LaTeX math ($...$, $$...$$,
+ * \(...\), \[...\]), clickable web links, clickable file pills (file:///, Codex <path with spaces>,
+ * POSIX/Windows paths with :line / #L anchors), AGY conversation:// links, Codex ::created-thread
+ * cards, and mentioned-file headers.
  */
+import katex from 'katex';
+import { classifyLinkTarget, trimBareUrl } from '../links.mjs';
 
 export function escapeHtml(str) {
   return String(str ?? '')
@@ -13,38 +18,247 @@ export function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
-function renderInline(raw) {
-  let text = escapeHtml(raw);
+function renderMath(tex, displayMode = false) {
+  const src = String(tex ?? '').trim();
+  if (!src) return '';
+  try {
+    const rendered = katex.renderToString(src, {
+      displayMode,
+      throwOnError: false,
+      strict: 'ignore',
+      trust: false,
+      output: 'htmlAndMathml',
+    });
+    return displayMode
+      ? `<div class="md-math-block">${rendered}</div>`
+      : `<span class="md-math-inline">${rendered}</span>`;
+  } catch {
+    return displayMode
+      ? `<div class="md-math-block"><code>${escapeHtml(src)}</code></div>`
+      : `<code class="md-code">${escapeHtml(src)}</code>`;
+  }
+}
 
-  // Extract inline code spans first so markdown inside backticks isn't transformed
-  const codeSlots = [];
-  text = text.replace(/`([^`\n]+)`/g, (_, code) => {
-    const idx = codeSlots.length;
-    codeSlots.push(`<code class="md-code">${code}</code>`);
-    return `\u0000CODE${idx}\u0000`;
+/**
+ * Deterministically replace inline `$ ... $` math while preserving literal escaped `\$`
+ * and avoiding false positives on currency ranges like `$5 to $10` or `$100 and $200`.
+ */
+function replaceInlineDollarMath(input, stash) {
+  let out = '';
+  let i = 0;
+  const len = input.length;
+
+  while (i < len) {
+    const ch = input[i];
+
+    // Escaped dollar `\$` -> literal `$`
+    if (ch === '\\' && i + 1 < len && input[i + 1] === '$') {
+      out += stash('$');
+      i += 2;
+      continue;
+    }
+
+    if (ch === '$') {
+      // Skip `$$` or trailing `$` or whitespace immediately after opening `$`
+      if (i + 1 >= len || input[i + 1] === '$' || /[\s\n\u0000]/.test(input[i + 1])) {
+        out += ch;
+        i++;
+        continue;
+      }
+
+      // Scan forward on the same line (and without crossing already-stashed slots) for closing `$`
+      let j = i + 1;
+      let found = -1;
+      while (j < len) {
+        const cj = input[j];
+        if (cj === '\n' || cj === '\u0000') break;
+        if (cj === '\\' && j + 1 < len) {
+          j += 2;
+          continue;
+        }
+        if (cj === '$') {
+          const prevChar = input[j - 1];
+          const nextChar = j + 1 < len ? input[j + 1] : '';
+          if (j > i + 1 && !/\s/.test(prevChar) && !/[0-9]/.test(nextChar)) {
+            found = j;
+            break;
+          }
+        }
+        j++;
+      }
+
+      if (found > i + 1) {
+        const expr = input.slice(i + 1, found);
+        out += stash(renderMath(expr, false));
+        i = found + 1;
+        continue;
+      }
+    }
+
+    out += ch;
+    i++;
+  }
+
+  return out;
+}
+
+function fileIconSvg(ext) {
+  const e = (ext || '').toLowerCase();
+  if (e === '.pdf') {
+    return '<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 2h5.5L13 5.5V14H4V2z"/><path d="M9.5 2V5.5H13"/><path d="M6 10h4"/></svg>';
+  }
+  if (['.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.bmp'].includes(e)) {
+    return '<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="2" y="3" width="12" height="10" rx="1.5"/><circle cx="6" cy="6.5" r="1"/><path d="M2.5 11.5l3.2-3 2.3 2.2 2-1.8 3.5 3.1"/></svg>';
+  }
+  if (!e) {
+    return '<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.5 1.5h4.5A1.5 1.5 0 0 1 14 6v6a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 12V4.5z"/></svg>';
+  }
+  return '<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 2h5.5L13 5.5V14H4V2z"/><path d="M9.5 2V5.5H13"/></svg>';
+}
+
+function threadIconSvg() {
+  return '<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 3.5h11v7.5H6.5L3.5 13.5V11H2.5z"/></svg>';
+}
+
+function renderFilePillHtml(info, label) {
+  const lineText = info.startLine
+    ? (info.endLine && info.endLine !== info.startLine ? `L${info.startLine}-${info.endLine}` : `L${info.startLine}`)
+    : '';
+  const lineBadge = lineText ? `<span class="md-line-badge">${escapeHtml(lineText)}</span>` : '';
+  const tooltip = `${info.path}${lineText ? ` (${lineText})` : ''} — 点击预览或打开`;
+  return (
+    `<button type="button" class="md-link-pill md-file-pill" data-link-kind="file"` +
+    ` data-link-target="${escapeHtml(info.rawTarget || info.path)}"` +
+    ` data-link-path="${escapeHtml(info.path)}"` +
+    ` data-link-uri="${escapeHtml(info.fileUri || '')}"` +
+    ` data-link-line="${info.startLine || ''}"` +
+    ` data-link-end-line="${info.endLine || ''}"` +
+    ` title="${escapeHtml(tooltip)}">` +
+    `${fileIconSvg(info.ext)}` +
+    `<span class="md-pill-label">${escapeHtml(label)}</span>` +
+    `${lineBadge}</button>`
+  );
+}
+
+function renderThreadPillHtml(source, threadId, label, options = {}, asCard = false) {
+  const resolvedTitle =
+    typeof options.resolveThreadTitle === 'function' ? options.resolveThreadTitle(source, threadId) : '';
+  const isBareId = !label || label === threadId || label.startsWith('子对话 ');
+  const displayLabel = isBareId && resolvedTitle ? resolvedTitle : (label || resolvedTitle || threadId.slice(0, 8));
+  const srcName = source === 'codex' ? 'Codex' : 'AGY';
+  const tooltip = `点击跳转到 ${srcName} 对话: ${displayLabel} (${threadId})`;
+
+  if (asCard) {
+    return (
+      `<button type="button" class="md-thread-card" data-link-kind="thread"` +
+      ` data-thread-source="${escapeHtml(source)}"` +
+      ` data-thread-id="${escapeHtml(threadId)}"` +
+      ` title="${escapeHtml(tooltip)}">` +
+      `<span class="md-thread-card-ico">${threadIconSvg()}</span>` +
+      `<span class="md-thread-card-body">` +
+      `<span class="md-thread-card-kicker">已创建的关联对话 · ${escapeHtml(srcName)}</span>` +
+      `<span class="md-thread-card-title">${escapeHtml(displayLabel)}</span>` +
+      `</span>` +
+      `<span class="md-thread-card-go">打开 →</span>` +
+      `</button>`
+    );
+  }
+
+  return (
+    `<button type="button" class="md-link-pill md-thread-pill" data-link-kind="thread"` +
+    ` data-thread-source="${escapeHtml(source)}"` +
+    ` data-thread-id="${escapeHtml(threadId)}"` +
+    ` title="${escapeHtml(tooltip)}">` +
+    `${threadIconSvg()}` +
+    `<span class="md-pill-label">${escapeHtml(displayLabel)}</span>` +
+    `</button>`
+  );
+}
+
+function renderWebLinkHtml(url, label) {
+  return (
+    `<a class="md-link" href="${escapeHtml(url)}" data-link-kind="web" data-external-url="${escapeHtml(url)}"` +
+    ` target="_blank" rel="noopener noreferrer" title="${escapeHtml(url)}">` +
+    `${escapeHtml(label)}<span class="md-ext-arrow" aria-hidden="true">↗</span></a>`
+  );
+}
+
+function renderInline(raw, options = {}) {
+  let text = String(raw ?? '');
+  const slots = [];
+  const stash = (html) => {
+    const idx = slots.length;
+    slots.push(html);
+    return `\u0000SLOT${idx}\u0000`;
+  };
+
+  // 1. Inline code spans first so nothing inside backticks is interpreted
+  text = text.replace(/`([^`\n]+)`/g, (_, code) => stash(`<code class="md-code">${escapeHtml(code)}</code>`));
+
+  // 2. Codex spawned thread directives `::created-thread{threadId="..."}`
+  text = text.replace(/::created-thread\{([^}\n]+)\}/g, (whole, attrs) => {
+    const idMatch = attrs.match(/\bthreadId\s*=\s*"([^"]+)"/);
+    if (!idMatch) return whole;
+    const titleMatch = attrs.match(/\btitle\s*=\s*"([^"]+)"/);
+    return stash(renderThreadPillHtml('codex', idMatch[1], titleMatch ? titleMatch[1] : '', options, true));
   });
 
-  // Links: [label](url)
-  text = text.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, url) => {
-    const cleanUrl = url.replace(/&amp;/g, '&');
-    if (/^file:\/\//i.test(cleanUrl)) {
-      const prettyPath = decodeURIComponent(cleanUrl.replace(/^file:\/\/\/?/i, ''));
-      return `<span class="md-file-pill" title="${escapeHtml(prettyPath)}"><svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M4 2h5.5L13 5.5V14H4V2z"/><path d="M9.5 2V5.5H13"/></svg>${label}</span>`;
-    }
-    if (/^https?:\/\//i.test(cleanUrl)) {
-      return `<a class="md-link" href="${escapeHtml(cleanUrl)}" data-external-url="${escapeHtml(cleanUrl)}" target="_blank" rel="noopener noreferrer">${label}</a>`;
-    }
-    return label;
+  // 3. Codex inline annotation markers `:codex-annotation{index="N" id="..."}`
+  text = text.replace(/:codex-annotation\{([^}\n]+)\}/g, (_, attrs) => {
+    const idxMatch = attrs.match(/\bindex\s*=\s*"?(\d+)"?/);
+    const n = idxMatch ? idxMatch[1] : '•';
+    return stash(`<span class="md-anno-badge" title="批注 #${escapeHtml(n)}">#${escapeHtml(n)}</span>`);
   });
 
-  // Bold, italic, strikethrough
+  // 4. Markdown links: both `[label](<target with spaces>)` and `[label](balanced-target)`
+  text = text.replace(
+    /\[([^\]\n]+)\]\((?:<([^>\n]+)>|((?:[^\s()<>]+|\([^\s()<>]*\))+))\)/g,
+    (_, label, angleTarget, plainTarget) => {
+      const rawTarget = angleTarget || plainTarget || '';
+      const info = classifyLinkTarget(rawTarget, options);
+      if (!info) return stash(escapeHtml(label));
+      if (info.kind === 'file') return stash(renderFilePillHtml(info, label));
+      if (info.kind === 'thread') return stash(renderThreadPillHtml(info.source, info.threadId, label, options, false));
+      if (info.kind === 'web') return stash(renderWebLinkHtml(info.url, label));
+      if (info.kind === 'customization') {
+        return stash(
+          `<button type="button" class="md-link-pill md-custom-pill" data-link-kind="copy"` +
+          ` data-copy-text="${escapeHtml(info.rawTarget)}" title="点击复制 ${escapeHtml(info.rawTarget)}">` +
+          `<span class="md-pill-label">${escapeHtml(label)}</span></button>`
+        );
+      }
+      return stash(escapeHtml(label));
+    }
+  );
+
+  // 5. Bare http(s) URLs in remaining prose
+  text = text.replace(/https?:\/\/[^\s<>"'`\u0000]+/gi, (match) => {
+    const url = trimBareUrl(match);
+    const suffix = match.slice(url.length);
+    if (url.length <= 8) return match;
+    return stash(renderWebLinkHtml(url, url)) + suffix;
+  });
+
+  // 6. LaTeX math (stashed BEFORE HTML escaping & bold/italic so `_` and `*` inside math stay intact!)
+  // 6a. Display math inline (`$$...$$` and `\[...\]`)
+  text = text.replace(/\$\$([^$\u0000][\s\S]*?)\$\$/g, (_, expr) => stash(renderMath(expr, true)));
+  text = text.replace(/\\\[([^\u0000]+?)\\\]/g, (_, expr) => stash(renderMath(expr, true)));
+  // 6b. Inline `\(...\)` math (Codex style)
+  text = text.replace(/\\\(([^\u0000]+?)\\\)/g, (_, expr) => stash(renderMath(expr, false)));
+  // 6c. Inline `$ ... $` math (AGY / Markdown style)
+  text = replaceInlineDollarMath(text, stash);
+
+  // 7. Escape ALL remaining raw prose for guaranteed XSS safety
+  text = escapeHtml(text);
+
+  // 8. Bold, italic, strikethrough
   text = text.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
   text = text.replace(/__([^_]+)__/g, '<strong>$1</strong>');
   text = text.replace(/(^|[\s(（【])\*([^*\n]+)\*(?=[\s.,;:!?。，；：！？)）】]|$)/g, '$1<em>$2</em>');
   text = text.replace(/~~([^~]+)~~/g, '<del>$1</del>');
 
-  // Restore inline code slots
-  text = text.replace(/\u0000CODE(\d+)\u0000/g, (_, i) => codeSlots[Number(i)] || '');
+  // 9. Restore stashed HTML slots
+  text = text.replace(/\u0000SLOT(\d+)\u0000/g, (_, i) => slots[Number(i)] || '');
   return text;
 }
 
@@ -74,11 +288,49 @@ function renderCodeBlock(lang, codeLines) {
   </div>`;
 }
 
+/**
+ * Split a Markdown table row while ignoring `|` inside inline code, `$...$`, or `\(...\)`.
+ */
 function splitTableRow(line) {
   let s = line.trim();
   if (s.startsWith('|')) s = s.slice(1);
   if (s.endsWith('|')) s = s.slice(0, -1);
-  return s.split('|').map((c) => c.trim());
+
+  const cells = [];
+  let cur = '';
+  let inCode = false;
+  let inDollar = false;
+  let inParenMath = false;
+
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === '\\' && i + 1 < s.length) {
+      const nxt = s[i + 1];
+      if (!inCode && nxt === '(') inParenMath = true;
+      else if (!inCode && nxt === ')') inParenMath = false;
+      cur += ch + nxt;
+      i++;
+      continue;
+    }
+    if (ch === '`') {
+      inCode = !inCode;
+      cur += ch;
+      continue;
+    }
+    if (!inCode && ch === '$' && s[i + 1] !== '$') {
+      inDollar = !inDollar;
+      cur += ch;
+      continue;
+    }
+    if (ch === '|' && !inCode && !inDollar && !inParenMath) {
+      cells.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  cells.push(cur.trim());
+  return cells;
 }
 
 function isTableSeparator(line) {
@@ -88,7 +340,7 @@ function isTableSeparator(line) {
   return cells.length > 0 && cells.every((c) => /^:?-{2,}:?$/.test(c));
 }
 
-export function renderMarkdown(raw) {
+export function renderMarkdown(raw, options = {}) {
   if (!raw || typeof raw !== 'string') return '';
   const lines = raw.replace(/\r\n/g, '\n').split('\n');
   const html = [];
@@ -123,6 +375,62 @@ export function renderMarkdown(raw) {
       continue;
     }
 
+    // Display math block: $$ ... $$ (single-line or multi-line, only when properly closed)
+    const singleDollarBlock = line.match(/^\s*\$\$\s*(.+?)\s*\$\$\s*$/);
+    if (singleDollarBlock) {
+      html.push(renderMath(singleDollarBlock[1], true));
+      i++;
+      continue;
+    }
+    const openDollarBlock = line.match(/^\s*\$\$\s*(.*)$/);
+    if (openDollarBlock && !openDollarBlock[1].includes('$$')) {
+      let closeIdx = -1;
+      for (let k = i + 1; k < lines.length; k++) {
+        if (/\$\$\s*$/.test(lines[k])) {
+          closeIdx = k;
+          break;
+        }
+      }
+      if (closeIdx > i) {
+        const mathLines = [];
+        if (openDollarBlock[1].trim()) mathLines.push(openDollarBlock[1]);
+        for (let k = i + 1; k < closeIdx; k++) mathLines.push(lines[k]);
+        const tail = lines[closeIdx].replace(/\s*\$\$\s*$/, '');
+        if (tail.trim()) mathLines.push(tail);
+        html.push(renderMath(mathLines.join('\n'), true));
+        i = closeIdx + 1;
+        continue;
+      }
+    }
+
+    // Display math block: \[ ... \] (single-line or multi-line, only when properly closed)
+    const singleBracketBlock = line.match(/^\s*\\\[\s*(.+?)\s*\\\]\s*$/);
+    if (singleBracketBlock) {
+      html.push(renderMath(singleBracketBlock[1], true));
+      i++;
+      continue;
+    }
+    const openBracketBlock = line.match(/^\s*\\\[\s*(.*)$/);
+    if (openBracketBlock && !openBracketBlock[1].includes('\\]')) {
+      let closeIdx = -1;
+      for (let k = i + 1; k < lines.length; k++) {
+        if (/\\\]\s*$/.test(lines[k])) {
+          closeIdx = k;
+          break;
+        }
+      }
+      if (closeIdx > i) {
+        const mathLines = [];
+        if (openBracketBlock[1].trim()) mathLines.push(openBracketBlock[1]);
+        for (let k = i + 1; k < closeIdx; k++) mathLines.push(lines[k]);
+        const tail = lines[closeIdx].replace(/\s*\\\]\s*$/, '');
+        if (tail.trim()) mathLines.push(tail);
+        html.push(renderMath(mathLines.join('\n'), true));
+        i = closeIdx + 1;
+        continue;
+      }
+    }
+
     // Horizontal rule
     if (/^\s*([-*_])\s*\1\s*\1[\s\-*_]*$/.test(line)) {
       html.push('<hr class="md-hr" />');
@@ -130,11 +438,21 @@ export function renderMarkdown(raw) {
       continue;
     }
 
-    // Heading
+    // Heading (with special handling for Codex `## filename: /abs/path` attached file headers)
     const headingMatch = line.match(/^\s*(#{1,4})\s+(.+)$/);
     if (headingMatch) {
       const level = headingMatch[1].length;
-      html.push(`<h${level} class="md-h md-h${level}">${renderInline(headingMatch[2].trim())}</h${level}>`);
+      const headingBody = headingMatch[2].trim();
+      const mentionedFile = headingBody.match(/^([^:\n]+?):\s*((?:[a-zA-Z]:[\\/]|\/)[^\r\n]+)$/);
+      if (level === 2 && mentionedFile) {
+        const info = classifyLinkTarget(mentionedFile[2].trim(), options);
+        if (info && info.kind === 'file') {
+          html.push(`<div class="md-mentioned-file">${renderFilePillHtml(info, mentionedFile[1].trim())}</div>`);
+          i++;
+          continue;
+        }
+      }
+      html.push(`<h${level} class="md-h md-h${level}">${renderInline(headingBody, options)}</h${level}>`);
       i++;
       continue;
     }
@@ -148,8 +466,8 @@ export function renderMarkdown(raw) {
         rows.push(splitTableRow(lines[i]));
         i++;
       }
-      const thead = `<thead><tr>${headers.map((h) => `<th>${renderInline(h)}</th>`).join('')}</tr></thead>`;
-      const tbody = `<tbody>${rows.map((r) => `<tr>${headers.map((_, idx) => `<td>${renderInline(r[idx] || '')}</td>`).join('')}</tr>`).join('')}</tbody>`;
+      const thead = `<thead><tr>${headers.map((h) => `<th>${renderInline(h, options)}</th>`).join('')}</tr></thead>`;
+      const tbody = `<tbody>${rows.map((r) => `<tr>${headers.map((_, idx) => `<td>${renderInline(r[idx] || '', options)}</td>`).join('')}</tr>`).join('')}</tbody>`;
       html.push(`<div class="md-table-wrap"><table class="md-table">${thead}${tbody}</table></div>`);
       continue;
     }
@@ -161,7 +479,7 @@ export function renderMarkdown(raw) {
         qLines.push(lines[i].replace(/^\s*>\s?/, ''));
         i++;
       }
-      html.push(`<blockquote class="md-quote">${renderMarkdown(qLines.join('\n'))}</blockquote>`);
+      html.push(`<blockquote class="md-quote">${renderMarkdown(qLines.join('\n'), options)}</blockquote>`);
       continue;
     }
 
@@ -175,7 +493,7 @@ export function renderMarkdown(raw) {
           itemText += '\n' + lines[i].trim();
           i++;
         }
-        items.push(`<li>${renderInline(itemText).replace(/\n/g, '<br/>')}</li>`);
+        items.push(`<li>${renderInline(itemText, options).replace(/\n/g, '<br/>')}</li>`);
       }
       html.push(`<ul class="md-list">${items.join('')}</ul>`);
       continue;
@@ -191,7 +509,7 @@ export function renderMarkdown(raw) {
           itemText += '\n' + lines[i].trim();
           i++;
         }
-        items.push(`<li>${renderInline(itemText).replace(/\n/g, '<br/>')}</li>`);
+        items.push(`<li>${renderInline(itemText, options).replace(/\n/g, '<br/>')}</li>`);
       }
       html.push(`<ol class="md-list md-ol">${items.join('')}</ol>`);
       continue;
@@ -202,13 +520,13 @@ export function renderMarkdown(raw) {
     while (
       i < lines.length &&
       lines[i].trim() &&
-      !/^\s*(#{1,4}\s+|[-*+]\s+|\d+\.\s+|>\s?|(`{3,}|~{3,})|([-*_])\s*\4\s*\4)/.test(lines[i])
+      !/^\s*(#{1,4}\s+|[-*+]\s+|\d+\.\s+|>\s?|(`{3,}|~{3,})|\$\$|\\\[|([-*_])\s*\4\s*\4)/.test(lines[i])
     ) {
       if (lines[i].includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1])) break;
       paraLines.push(lines[i]);
       i++;
     }
-    html.push(`<p class="md-p">${renderInline(paraLines.join('\n')).replace(/\n/g, '<br/>')}</p>`);
+    html.push(`<p class="md-p">${renderInline(paraLines.join('\n'), options).replace(/\n/g, '<br/>')}</p>`);
   }
 
   return html.join('\n');

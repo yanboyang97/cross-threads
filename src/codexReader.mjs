@@ -217,7 +217,14 @@ function extractUserContentBlocks(content) {
       const t = cleanCodexUserText(block.text);
       if (t) parts.push(t);
     } else if (block.type === 'localImage' || block.type === 'input_image') {
-      parts.push('[图片附件]');
+      const imgPath = block.path || block.file_path || block.image_path || '';
+      if (typeof imgPath === 'string' && imgPath.trim()) {
+        const clean = normalizeFsPath(imgPath.trim());
+        const name = path.basename(clean) || '图片附件';
+        parts.push(`[图片附件: ${name}](<${clean}>)`);
+      } else {
+        parts.push('[图片附件]');
+      }
     }
   }
   return parts.join('\n').trim();

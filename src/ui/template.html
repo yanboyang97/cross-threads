@@ -4,6 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Cross Threads — AGY & Codex</title>
+  <style>/* __KATEX_CSS__ */</style>
   <style>
     :root {
       --bg-1: var(--color-background-primary, #ffffff);
@@ -851,14 +852,294 @@
     .md-copy-code { border: none; background: transparent; color: var(--fg-2); font-size: 11px; font-family: inherit; cursor: pointer; padding: 1px 6px; border-radius: 4px; }
     .md-copy-code:hover { background: var(--bg-3); color: var(--fg-1); }
     .md-pre { margin: 0; padding: 10px 12px; overflow-x: auto; font-family: var(--mono); font-size: 12px; line-height: 1.5; color: var(--fg-1); }
-    .md-link { color: var(--accent); text-decoration: none; }
+    .md-link {
+      color: var(--accent);
+      text-decoration: none;
+      display: inline-flex;
+      align-items: baseline;
+      gap: 2px;
+      word-break: break-all;
+    }
     .md-link:hover { text-decoration: underline; }
-    .md-file-pill { display: inline-flex; align-items: center; gap: 4px; padding: 1px 7px; border-radius: 5px; background: var(--bg-2); border: 1px solid var(--bd-1); color: var(--fg-1); font-size: 12px; }
+    .md-ext-arrow { font-size: 10px; opacity: 0.72; }
+    .md-link-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 1px 7px;
+      margin: 1px 2px;
+      border-radius: 6px;
+      background: var(--bg-2);
+      border: 1px solid var(--bd-1);
+      color: var(--fg-1);
+      font-family: inherit;
+      font-size: 12px;
+      line-height: 1.45;
+      cursor: pointer;
+      vertical-align: baseline;
+      max-width: 100%;
+      transition: background 0.12s, border-color 0.12s, color 0.12s;
+    }
+    .md-link-pill:hover {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+    .md-link-pill svg { flex-shrink: 0; opacity: 0.8; }
+    .md-pill-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .md-line-badge {
+      font-family: var(--mono);
+      font-size: 10px;
+      color: var(--fg-3);
+      background: var(--bg-3);
+      padding: 0 4px;
+      border-radius: 4px;
+      flex-shrink: 0;
+    }
+    .md-link-pill:hover .md-line-badge { color: var(--accent); background: var(--bg-1); }
+    .md-thread-pill { background: var(--accent-soft); border-color: transparent; color: var(--accent); }
+    .md-thread-pill:hover { border-color: var(--accent); }
+    .md-thread-card {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      width: 100%;
+      max-width: 440px;
+      margin: 8px 0 4px;
+      padding: 8px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--bd-1);
+      background: var(--bg-2);
+      color: var(--fg-1);
+      font-family: inherit;
+      text-align: left;
+      cursor: pointer;
+      transition: background 0.12s, border-color 0.12s;
+    }
+    .md-thread-card:hover { background: var(--accent-soft); border-color: var(--accent); }
+    .md-thread-card-ico {
+      width: 26px;
+      height: 26px;
+      border-radius: 7px;
+      background: var(--bg-1);
+      border: 1px solid var(--bd-1);
+      color: var(--accent);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .md-thread-card-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+    .md-thread-card-kicker { font-size: 10.5px; color: var(--fg-3); }
+    .md-thread-card-title { font-size: 12.5px; font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .md-thread-card-go { font-size: 11px; font-weight: 600; color: var(--accent); flex-shrink: 0; }
+    .md-anno-badge {
+      display: inline-block;
+      font-size: 10px;
+      font-weight: 600;
+      color: var(--fg-3);
+      background: var(--bg-3);
+      padding: 0 4px;
+      border-radius: 4px;
+      vertical-align: super;
+      margin-left: 2px;
+    }
+    .md-mentioned-file { margin: 6px 0; }
+    .md-math-inline .katex { font-size: 1.04em; color: inherit; }
+    .md-math-block {
+      margin: 10px 0;
+      padding: 6px 8px;
+      overflow-x: auto;
+      overflow-y: hidden;
+      text-align: center;
+      border-radius: 8px;
+      background: var(--bg-sidebar);
+      border: 1px solid var(--bd-2);
+    }
+    .md-math-block .katex-display { margin: 2px 0; }
+    .md-math-block .katex { font-size: 1.08em; color: inherit; }
     .md-table-wrap { overflow-x: auto; margin: 8px 0 12px; border: 1px solid var(--bd-1); border-radius: 8px; }
     .md-table { width: 100%; border-collapse: collapse; font-size: 12px; }
     .md-table th, .md-table td { padding: 6px 10px; border-bottom: 1px solid var(--bd-2); text-align: left; }
     .md-table th { background: var(--bg-2); font-weight: 600; }
     .md-table tr:last-child td { border-bottom: none; }
+
+    /* Thread Links Quick Drawer & Back Nav */
+    .thread-nav-back {
+      display: none;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--bd-1);
+      background: var(--bg-2);
+      color: var(--accent);
+      font-size: 11px;
+      font-weight: 550;
+      font-family: inherit;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .thread-nav-back.show { display: inline-flex; }
+    .thread-nav-back:hover { background: var(--accent-soft); border-color: var(--accent); }
+
+    .thread-links-panel {
+      display: none;
+      flex-direction: column;
+      gap: 8px;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--bd-1);
+      background: var(--bg-sidebar);
+      max-height: 210px;
+      overflow-y: auto;
+      flex-shrink: 0;
+    }
+    .thread-links-panel.open { display: flex; }
+    .links-group-title {
+      font-size: 10.5px;
+      font-weight: 650;
+      color: var(--fg-3);
+      margin-bottom: 4px;
+    }
+    .links-chip-wrap {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+
+    /* ========== BUILT-IN READ-ONLY FILE PREVIEW MODAL ========== */
+    .file-overlay {
+      display: none;
+      position: absolute;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.42);
+      z-index: 50;
+      align-items: center;
+      justify-content: center;
+      padding: 12px;
+    }
+    .file-overlay.open { display: flex; }
+    .file-dialog {
+      width: 100%;
+      max-width: 820px;
+      height: 88vh;
+      background: var(--bg-1);
+      border: 1px solid var(--bd-1);
+      border-radius: 12px;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      box-shadow: 0 18px 46px rgba(0, 0, 0, 0.28);
+    }
+    .file-dialog-head {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--bd-1);
+      background: var(--bg-sidebar);
+      flex-shrink: 0;
+    }
+    .file-head-top {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+    .file-host-pill {
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: var(--bg-3);
+      color: var(--fg-2);
+      flex-shrink: 0;
+    }
+    .file-host-pill.remote { background: var(--agy-soft); color: var(--agy); }
+    .file-title-col { flex: 1; min-width: 0; }
+    .file-name { font-size: 13px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .file-path { font-size: 11px; color: var(--fg-3); font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .file-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+    .file-body {
+      flex: 1;
+      overflow: auto;
+      padding: 12px 14px 24px;
+      background: var(--bg-1);
+    }
+    .file-md-body { max-width: 740px; margin: 0 auto; font-size: 13px; line-height: 1.7; }
+    .code-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-family: var(--mono);
+      font-size: 12px;
+      line-height: 1.55;
+    }
+    .code-table td { padding: 0 8px; vertical-align: top; }
+    .code-ln {
+      width: 1%;
+      min-width: 42px;
+      text-align: right;
+      color: var(--fg-3);
+      user-select: none;
+      border-right: 1px solid var(--bd-2);
+    }
+    .code-txt { white-space: pre-wrap; word-break: break-word; padding-left: 12px !important; }
+    .code-row.is-highlight { background: var(--warn-soft); }
+    .code-row.is-highlight .code-ln { color: var(--warn); font-weight: 700; }
+    .file-pager {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 12px 0 4px;
+      font-size: 12px;
+      color: var(--fg-3);
+    }
+    .file-img-wrap {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 0;
+    }
+    .file-img-wrap img {
+      max-width: 100%;
+      height: auto;
+      border-radius: 8px;
+      border: 1px solid var(--bd-1);
+      background: #fff;
+    }
+    .dir-list { display: flex; flex-direction: column; gap: 2px; }
+    .dir-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      width: 100%;
+      padding: 6px 10px;
+      border: none;
+      border-radius: 7px;
+      background: transparent;
+      color: var(--fg-1);
+      font-family: inherit;
+      font-size: 12.5px;
+      text-align: left;
+      cursor: pointer;
+    }
+    .dir-row:hover { background: var(--bg-2); }
+    .dir-row-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .dir-row-size { font-size: 11px; color: var(--fg-3); font-family: var(--mono); flex-shrink: 0; }
+    .pdf-text-pre {
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-family: var(--font);
+      font-size: 13px;
+      line-height: 1.7;
+      margin: 0;
+      padding: 12px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--bd-1);
+      background: var(--bg-sidebar);
+    }
 
     /* ========== EXTENSIBLE SSH HOST MANAGER OVERLAY ========== */
     .hosts-overlay {
@@ -1127,6 +1408,7 @@
                   <path d="M10 3.5L5.5 8L10 12.5"/>
                 </svg>
               </button>
+              <button type="button" class="thread-nav-back" id="threadNavBackBtn" title="返回上一条关联对话">← 上一对话</button>
               <span class="source-tag" id="detailSourceTag"></span>
               <div class="detail-title-group">
                 <div class="detail-title" id="detailTitle"></div>
@@ -1143,6 +1425,7 @@
               <button type="button" class="btn btn-primary" id="attachBtn" style="display:none">+ 引用到当前对话</button>
               <button type="button" class="btn" id="sendRefBtn" style="display:none">发送并参考</button>
               <button type="button" class="btn" id="selectModeBtn">勾选轮次</button>
+              <button type="button" class="btn" id="linksToggleBtn" style="display:none">🔗 链接</button>
               <button type="button" class="btn" id="copyTextBtn">复制内容</button>
               <button type="button" class="btn" id="copyPtrBtn" title="复制单行 MCP 读取指令，适合粘贴到 Codex">复制引用指令</button>
               <label class="toggle-pill" title="展开模型中间过程说明与工具调用记录">
@@ -1150,6 +1433,8 @@
               </label>
             </div>
           </header>
+
+          <div class="thread-links-panel" id="threadLinksPanel"></div>
 
           <div class="chat-scroll" id="chatScroll">
             <div class="chat-inner" id="chatInner"></div>
@@ -1183,6 +1468,29 @@
           </button>
         </div>
         <div class="hosts-dialog-body" id="hostsDialogBody"></div>
+      </div>
+    </div>
+
+    <!-- Built-in Read-Only Linked File Preview Modal -->
+    <div class="file-overlay" id="fileOverlay">
+      <div class="file-dialog">
+        <div class="file-dialog-head">
+          <div class="file-head-top">
+            <button type="button" class="thread-nav-back" id="fileBackBtn" title="返回上一个文件">← 返回</button>
+            <span class="file-host-pill" id="fileHostPill">本机</span>
+            <div class="file-title-col">
+              <div class="file-name" id="fileName"></div>
+              <div class="file-path" id="filePath"></div>
+            </div>
+            <button type="button" class="close-btn" id="closeFileBtn" title="关闭预览 (Esc)">
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round">
+                <path d="M4 4l8 8M12 4l-8 8"/>
+              </svg>
+            </button>
+          </div>
+          <div class="file-actions" id="fileActions"></div>
+        </div>
+        <div class="file-body" id="fileBody"></div>
       </div>
     </div>
   </div>

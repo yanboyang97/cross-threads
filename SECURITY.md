@@ -16,7 +16,11 @@
    - Every SSH invocation enforces `-o BatchMode=yes -o ClearAllForwardings=yes -o ConnectTimeout=5 -T` so it never hangs on interactive password prompts and never collides with port-forwarding rules in `~/.ssh/config`.
    - Remote deployments run with `--local-only`, preventing recursive SSH hopping.
 
-4. **XSS-Safe UI Rendering**
+4. **Safe Read-Only Linked File Access**
+   - `read_linked_file` (local and SSH remote) is strictly read-only, enforces bounded reads (never loading huge binaries into memory), rejects device/special files, and blocks private keys and credential stores (e.g. `~/.ssh/id_*`, `*.pem`, `*.p12`, `.aws/credentials`, `.netrc`, `.env`).
+   - Local OS reveal/open actions (`app_open_local_target`) are strictly `visibility: ["app"]` (never exposed to models), spawn OS binaries directly without a shell, validate `http:`/`https:` URLs, and enforce a strict non-executable document/media extension allowlist.
+
+5. **XSS-Safe UI Rendering**
    - The embedded sidebar UI escapes all dynamic metadata and Markdown input before DOM rendering, blocking inline `<script>` injection from conversation content or SSH error messages.
 
 ## Reporting a Vulnerability
