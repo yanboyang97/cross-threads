@@ -396,7 +396,7 @@ if mode == "uninstall":
             with open(cfg, "w", encoding="utf-8") as f:
                 f.write(new_txt.rstrip() + "\n")
             removed.append("config.toml:[mcp_servers.cross_threads]")
-    sys.stdout.write(json.dumps({"ok": True, "removed": removed}, ensure_ascii=False))
+    sys.stdout.write(json.dumps({"ok": True, "removed": removed}, ensure_ascii=True))
     sys.exit(0)
 
 # Find Node >= 18 binary on remote
@@ -423,7 +423,7 @@ for c in cands:
             pass
 
 if not node_path:
-    sys.stdout.write(json.dumps({"ok": False, "error": "远端未找到 Node.js >= 18，无法部署远端 MCP Server"}, ensure_ascii=False))
+    sys.stdout.write(json.dumps({"ok": False, "error": "远端未找到 Node.js >= 18，无法部署远端 MCP Server"}, ensure_ascii=True))
     sys.exit(0)
 
 # Write plugin files
@@ -511,7 +511,7 @@ sys.stdout.write(json.dumps({
     "codexConfigured": codex_configured,
     "smokeOutput": smoke_out,
     "smokeData": smoke_data,
-}, ensure_ascii=False))
+}, ensure_ascii=True))
 `;
 
 /**
@@ -537,7 +537,7 @@ export async function deployRemoteHost(host, { pluginRootDir, dataDir = '', inde
     files[rel] = fs.readFileSync(abs).toString('base64');
   }
 
-  let version = '0.4.1';
+  let version = '0.4.2';
   try {
     version = JSON.parse(fs.readFileSync(path.join(pluginRootDir, 'plugin.json'), 'utf8')).version || version;
   } catch {}

@@ -37,7 +37,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const APP_URI = 'ui://cross-threads/app.html';
-const VERSION = '0.4.1';
+const VERSION = '0.4.2';
 
 function parseCliArgs(argv) {
   const args = { dataDir: '', localOnly: false, smokeTest: false };
@@ -1189,9 +1189,17 @@ async function main() {
   await server.connect(transport);
 }
 
+function safeRealpath(p) {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
 const isDirectRun =
-  process.argv[1] &&
-  path.resolve(process.argv[1]).toLowerCase() === path.resolve(__filename).toLowerCase();
+  Boolean(process.argv[1]) &&
+  safeRealpath(process.argv[1]).toLowerCase() === safeRealpath(__filename).toLowerCase();
 
 if (isDirectRun) {
   main().catch((err) => {

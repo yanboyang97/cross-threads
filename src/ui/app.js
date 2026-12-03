@@ -16,13 +16,13 @@ const GENERAL_KEY = '__general__';
 const INITIAL_SHOW_PER_PROJECT = 10;
 const ToggleAuxPaneResultSchema = z.object({ isError: z.boolean().optional() }).passthrough();
 
-const mcpApp = new App({ name: 'Cross Threads', version: '0.4.1' }, {}, { autoResize: false });
+const mcpApp = new App({ name: 'Cross Threads', version: '0.4.2' }, {}, { autoResize: false });
 const detailReqGuard = createLatestRequestGuard();
 const listReqGuard = createLatestRequestGuard();
 const fileReqGuard = createLatestRequestGuard();
 
 const state = {
-  version: '0.4.1',
+  version: '0.4.2',
   localOnly: false,
   localHostname: '',
   local: { projects: [], threads: [], stats: null },

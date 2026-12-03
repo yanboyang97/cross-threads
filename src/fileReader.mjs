@@ -235,7 +235,7 @@ try:
             if len(png_bytes) <= 1800000:
                 result["imageBase64"] = base64.b64encode(png_bytes).decode("ascii")
     doc.close()
-    sys.stdout.write(json.dumps(result, ensure_ascii=False))
+    sys.stdout.write(json.dumps(result, ensure_ascii=True))
     sys.exit(0)
 except Exception:
     pass
@@ -275,7 +275,7 @@ for mod_name in ("pypdf", "PyPDF2"):
                 result["content"] = "".join(parts).strip()
             if render_image or len(result["content"]) < 80:
                 result["imageBase64"] = render_with_pdftoppm(result["page"])
-        sys.stdout.write(json.dumps(result, ensure_ascii=False))
+        sys.stdout.write(json.dumps(result, ensure_ascii=True))
         sys.exit(0)
     except Exception:
         pass
@@ -314,7 +314,7 @@ try:
                 result["content"] = "".join(parts).strip()
             if render_image or len(result["content"]) < 80:
                 result["imageBase64"] = render_with_pdftoppm(result["page"])
-    sys.stdout.write(json.dumps(result, ensure_ascii=False))
+    sys.stdout.write(json.dumps(result, ensure_ascii=True))
     sys.exit(0)
 except Exception:
     pass
@@ -354,7 +354,7 @@ if render_image or len(result["content"]) < 80:
         if result["extractor"] == "none":
             result["extractor"] = "pdftoppm"
 
-sys.stdout.write(json.dumps(result, ensure_ascii=False))
+sys.stdout.write(json.dumps(result, ensure_ascii=True))
 `;
 
 function extractLocalPdf(filePath, { page = 0, maxChars = 24000, renderImage = false } = {}) {

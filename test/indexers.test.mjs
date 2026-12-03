@@ -557,7 +557,13 @@ test('Codex reader preserves upstream user_message events, applies thread_rolled
         const out = execFileSync(pyBin, ['-', 'read', b64], {
           input: REMOTE_AGENT_PY,
           encoding: 'utf8',
-          env: { ...process.env, HOME: tmpRoot, USERPROFILE: tmpRoot, CODEX_HOME: codexDir },
+          env: {
+            ...process.env,
+            HOME: tmpRoot,
+            USERPROFILE: tmpRoot,
+            CODEX_HOME: codexDir,
+            PYTHONIOENCODING: 'ascii',
+          },
           timeout: 8000,
         });
         return JSON.parse(out.trim());

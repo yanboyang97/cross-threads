@@ -47,7 +47,7 @@ const PY_QUERY_SCRIPT = [
   'cur = conn.execute(sql, params)',
   'rows = [dict(r) for r in cur.fetchall()]',
   'conn.close()',
-  'sys.stdout.write(json.dumps(rows, ensure_ascii=False, default=str))',
+  'sys.stdout.write(json.dumps(rows, ensure_ascii=True, default=str))',
 ].join('\n');
 
 /**

@@ -15,7 +15,7 @@ import { buildReadThreadPointerCall } from '../src/ui/controller.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const serverPath = path.resolve(__dirname, '..', 'dist', 'server.mjs');
 
-test('bundled dist/server.mjs exposes v0.4.1 MCP tools, read_linked_file, SSH manager, MCP App entrypoints, and ui:// HTML resource', async () => {
+test('bundled dist/server.mjs exposes v0.4.2 MCP tools, read_linked_file, SSH manager, MCP App entrypoints, and ui:// HTML resource', async () => {
   const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'cross-threads-mcp-'));
   const transport = new StdioClientTransport({
     command: process.execPath,
@@ -89,7 +89,7 @@ test('bundled dist/server.mjs exposes v0.4.1 MCP tools, read_linked_file, SSH ma
     const callRes = await client.callTool({ name: 'open_threads_panel', arguments: {} });
     assert.ok(!callRes.isError, 'open_threads_panel({}) should not error');
     assert.ok(callRes.structuredContent, 'structuredContent must be returned');
-    assert.equal(callRes.structuredContent.version, '0.4.1');
+    assert.equal(callRes.structuredContent.version, '0.4.2');
     assert.equal(callRes.structuredContent.localOnly, false);
     assert.ok(Array.isArray(callRes.structuredContent.projects));
     assert.ok(Array.isArray(callRes.structuredContent.threads));
@@ -131,7 +131,7 @@ test('bundled dist/server.mjs supports --local-only mode and --smoke-test for re
   });
   const smoke = JSON.parse(smokeRaw.trim());
   assert.equal(smoke.ok, true);
-  assert.equal(smoke.version, '0.4.1');
+  assert.equal(smoke.version, '0.4.2');
 
   const transport = new StdioClientTransport({
     command: process.execPath,

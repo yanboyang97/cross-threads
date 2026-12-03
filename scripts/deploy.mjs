@@ -191,9 +191,17 @@ export function runDeploy(mode = '--all', options = {}) {
   }
 }
 
+function safeRealpath(p) {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
 const isDirectRun =
-  process.argv[1] &&
-  path.resolve(process.argv[1]).toLowerCase() === path.resolve(__filename).toLowerCase();
+  Boolean(process.argv[1]) &&
+  safeRealpath(process.argv[1]).toLowerCase() === safeRealpath(__filename).toLowerCase();
 
 if (isDirectRun) {
   runDeploy(process.argv[2] || '--all');

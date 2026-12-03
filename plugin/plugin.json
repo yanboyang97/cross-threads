@@ -1,7 +1,7 @@
 {
   "name": "cross-threads",
   "displayName": "Cross Threads (AGY + Codex)",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "Read-only unified conversation sidebar and cross-reference bridge for Antigravity 2.0 and Codex Desktop across local and extensible SSH remote hosts.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

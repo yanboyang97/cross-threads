@@ -1516,7 +1516,7 @@ def main():
         res = cmd_read_file(args)
     else:
         res = {"error": "Unknown command: " + cmd}
-    sys.stdout.write(json.dumps(res, ensure_ascii=False, default=str))
+    sys.stdout.write(json.dumps(res, ensure_ascii=True, default=str))
 
 
 if __name__ == "__main__":
