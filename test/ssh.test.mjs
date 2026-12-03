@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,8 +11,10 @@ import {
   loadHostRegistry,
   parseSshConfig,
   removeManagedHost,
+  saveHostRegistry,
   upsertManagedHost,
 } from '../src/sshHosts.mjs';
+import { resolveHost } from '../src/sshRemote.mjs';
 
 test('assertValidSshTarget blocks option injection and unsafe characters', () => {
   assert.equal(assertValidSshTarget('gpu-box'), 'gpu-box');
@@ -102,6 +105,162 @@ test('parseSshConfig and discoverSshHosts deduplicate physical hosts across ~/.s
 
     const reg4 = removeManagedHost(dataDir, 'dev@203.0.113.40:2200', opts);
     assert.ok(!reg4.hosts.some((h) => h.id === 'dev@203.0.113.40:2200'));
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('discoverSshHosts and resolveHost keep aliases with different jump hosts or proxy routes strictly separate', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cross-threads-ssh-route-'));
+  try {
+    const sshDir = path.join(tmpRoot, '.ssh');
+    const confD = path.join(sshDir, 'conf.d');
+    const sshConfigPath = path.join(sshDir, 'config');
+    const dataDir = path.join(tmpRoot, 'data');
+    fs.mkdirSync(confD, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(confD, '10-bastions.conf'),
+      [
+        'Host bastion-prod',
+        '  HostName 203.0.113.10',
+        '  User ops',
+        '',
+        'Host bastion-staging',
+        '  HostName 203.0.113.20',
+        '  User ops',
+      ].join('\n'),
+      'utf8'
+    );
+
+    fs.writeFileSync(
+      sshConfigPath,
+      [
+        'Include conf.d/*.conf',
+        '',
+        'Host prod-app',
+        '  HostName 10.0.0.10',
+        '  User deploy',
+        '  Port 22',
+        '  ProxyJump bastion-prod',
+        '',
+        'Host staging-app',
+        '  HostName 10.0.0.10',
+        '  User deploy',
+        '  Port 22',
+        '  ProxyJump bastion-staging',
+        '',
+        'Host staging-app_agy',
+        '  HostName 10.0.0.10',
+        '  User deploy',
+        '  Port 22',
+        '  ProxyJump bastion-staging',
+        '',
+        'Host direct-app',
+        '  HostName 10.0.0.10',
+        '  User deploy',
+        '  Port 22',
+        '',
+        'Host cmd-prod',
+        '  HostName 10.0.0.20',
+        '  User deploy',
+        '  ProxyCommand ssh -W %h:%p bastion-prod',
+        '',
+        'Host cmd-staging',
+        '  HostName 10.0.0.20',
+        '  User deploy',
+        '  ProxyCommand ssh -W %h:%p bastion-staging',
+        '',
+        'Host wild-staging-1',
+        '  HostName 10.0.0.30',
+        '  User deploy',
+        '',
+        'Host wild-prod-1',
+        '  HostName 10.0.0.30',
+        '  User deploy',
+        '',
+        'Host wild-staging-*',
+        '  ProxyJump bastion-staging',
+        '',
+        'Host wild-prod-*',
+        '  ProxyJump bastion-prod',
+      ].join('\n'),
+      'utf8'
+    );
+
+    const opts = { sshConfigPath, homeDir: tmpRoot };
+    const discovered = discoverSshHosts(opts);
+
+    // Confirm with real OpenSSH (`ssh -G`) when installed that prod-app and staging-app use different jump hosts
+    try {
+      const prodOut = execFileSync('ssh', ['-G', '-F', sshConfigPath, '--', 'prod-app'], {
+        encoding: 'utf8',
+        timeout: 2000,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      const stgOut = execFileSync('ssh', ['-G', '-F', sshConfigPath, '--', 'staging-app'], {
+        encoding: 'utf8',
+        timeout: 2000,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      assert.match(prodOut, /^proxyjump bastion-prod$/m);
+      assert.match(stgOut, /^proxyjump bastion-staging$/m);
+    } catch {
+      // ssh binary unavailable in environment
+    }
+
+    const prodHost = discovered.find((h) => h.aliases.includes('prod-app'));
+    const stagingHost = discovered.find((h) => h.aliases.includes('staging-app'));
+    const directHost = discovered.find((h) => h.aliases.includes('direct-app'));
+    assert.ok(prodHost && stagingHost && directHost);
+
+    // Distinct routes MUST NOT merge into the same host ID
+    assert.notEqual(prodHost.id, stagingHost.id);
+    assert.notEqual(prodHost.id, directHost.id);
+    assert.notEqual(stagingHost.id, directHost.id);
+    assert.equal(prodHost.sshAlias, 'prod-app');
+    assert.equal(stagingHost.sshAlias, 'staging-app');
+    assert.deepEqual(stagingHost.aliases.sort(), ['staging-app', 'staging-app_agy']);
+
+    // ProxyCommand and wildcard-inherited ProxyJump routes must also stay distinct
+    const cmdProd = discovered.find((h) => h.aliases.includes('cmd-prod'));
+    const cmdStaging = discovered.find((h) => h.aliases.includes('cmd-staging'));
+    assert.ok(cmdProd && cmdStaging);
+    assert.notEqual(cmdProd.id, cmdStaging.id);
+
+    const wildProd = discovered.find((h) => h.aliases.includes('wild-prod-1'));
+    const wildStaging = discovered.find((h) => h.aliases.includes('wild-staging-1'));
+    assert.ok(wildProd && wildStaging);
+    assert.notEqual(wildProd.id, wildStaging.id);
+
+    // resolveHost for staging-app MUST return staging-app, never prod-app
+    assert.equal(resolveHost(dataDir, 'staging-app', opts)?.sshAlias, 'staging-app');
+    assert.equal(resolveHost(dataDir, 'prod-app', opts)?.sshAlias, 'prod-app');
+    assert.equal(resolveHost(dataDir, 'direct-app', opts)?.sshAlias, 'direct-app');
+
+    // Simulate legacy remote-hosts.json where prod-app & staging-app were previously merged under deploy@10.0.0.10:22
+    saveHostRegistry(dataDir, {
+      version: 1,
+      hosts: [
+        {
+          id: 'deploy@10.0.0.10:22',
+          label: 'prod-app',
+          sshAlias: 'prod-app',
+          hostName: '10.0.0.10',
+          user: 'deploy',
+          port: 22,
+          aliases: ['prod-app', 'staging-app'],
+          enabled: true,
+          custom: false,
+        },
+      ],
+    });
+
+    const migratedStaging = resolveHost(dataDir, 'staging-app', opts);
+    const migratedProd = resolveHost(dataDir, 'prod-app', opts);
+    assert.equal(migratedStaging?.sshAlias, 'staging-app', 'Legacy merged registry must not redirect staging-app to prod-app');
+    assert.equal(migratedProd?.sshAlias, 'prod-app');
+    assert.notEqual(migratedStaging?.id, migratedProd?.id);
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

@@ -161,7 +161,7 @@ function decorateRemoteIndex(host, rawData, syncedAt) {
   };
 }
 
-export async function syncRemoteHost(host, { dataDir = '', includeArchived = false, limit = 160 } = {}) {
+export async function syncRemoteHost(host, { dataDir = '', includeArchived = false, limit = 160, indexOptions = {} } = {}) {
   try {
     const [rawIndex, probeInfo] = await Promise.all([
       runRemotePy(
@@ -181,57 +181,77 @@ export async function syncRemoteHost(host, { dataDir = '', includeArchived = fal
     const decorated = decorateRemoteIndex(host, rawIndex, syncedAt);
     saveHostCache(dataDir, host.id, decorated);
 
-    upsertManagedHost(dataDir, {
-      id: host.id,
-      sshAlias: host.sshAlias,
-      label: host.label,
-      enabled: host.enabled,
-      lastSyncedAt: syncedAt,
-      lastError: '',
-      remotePluginVersion: probeInfo?.remotePluginVersion ?? host.remotePluginVersion ?? '',
-      remoteCodexConfigured: probeInfo?.remoteCodexConfigured ?? host.remoteCodexConfigured ?? false,
-    });
+    upsertManagedHost(
+      dataDir,
+      {
+        id: host.id,
+        sshAlias: host.sshAlias,
+        label: host.label,
+        enabled: host.enabled,
+        lastSyncedAt: syncedAt,
+        lastError: '',
+        remotePluginVersion: probeInfo?.remotePluginVersion ?? host.remotePluginVersion ?? '',
+        remoteCodexConfigured: probeInfo?.remoteCodexConfigured ?? host.remoteCodexConfigured ?? false,
+      },
+      indexOptions
+    );
 
     return { ok: true, data: decorated, probe: probeInfo };
   } catch (err) {
     const msg = String(err?.message || err).slice(0, 220);
-    upsertManagedHost(dataDir, {
-      id: host.id,
-      sshAlias: host.sshAlias,
-      label: host.label,
-      enabled: host.enabled,
-      lastError: msg,
-    });
+    upsertManagedHost(
+      dataDir,
+      {
+        id: host.id,
+        sshAlias: host.sshAlias,
+        label: host.label,
+        enabled: host.enabled,
+        lastError: msg,
+      },
+      indexOptions
+    );
     const cached = loadHostCache(dataDir, host.id);
     return { ok: false, error: msg, cached };
   }
 }
 
 export async function readRemoteThread(host, params = {}) {
+  const hasExplicitTurnIndices = Array.isArray(params.turnIndices) && params.turnIndices.length > 0;
+  const includeCommentary =
+    params.includeCommentary !== undefined
+      ? Boolean(params.includeCommentary)
+      : hasExplicitTurnIndices;
+
   const raw = await runRemotePy(
     host.sshAlias,
     'read',
     {
       source: params.source,
       id: params.id,
-      includeCommentary: Boolean(params.includeCommentary),
+      includeCommentary: hasExplicitTurnIndices ? true : includeCommentary,
       projectLabelHints: host.projectLabelHints || {},
     },
     18000
   );
 
-  const allTurns = raw.turns || [];
+  const canonicalTurns = raw.turns || [];
+  const visibleTurns = includeCommentary
+    ? canonicalTurns
+    : canonicalTurns.filter((t) => t.phase !== 'commentary');
   const mode = params.mode || 'full';
   const maxChars = Math.min(Math.max(Number(params.maxChars) || 32000, 1000), 120000);
 
-  let selectedTurns = allTurns;
-  if (Array.isArray(params.turnIndices) && params.turnIndices.length > 0) {
+  let selectedTurns = visibleTurns;
+  let totalTurns = visibleTurns.length;
+  if (hasExplicitTurnIndices) {
     const set = new Set(params.turnIndices.map((n) => Number(n)));
-    selectedTurns = allTurns.filter((t) => set.has(t.index));
+    const pool = params.includeCommentary === false ? visibleTurns : canonicalTurns;
+    selectedTurns = pool.filter((t) => set.has(t.index));
+    totalTurns = pool.length;
   } else if (mode === 'recent') {
-    selectedTurns = allTurns.slice(-10);
-  } else if (mode === 'digest' && allTurns.length > 8) {
-    selectedTurns = [...allTurns.slice(0, 2), ...allTurns.slice(-6)];
+    selectedTurns = visibleTurns.slice(-10);
+  } else if (mode === 'digest' && visibleTurns.length > 8) {
+    selectedTurns = [...visibleTurns.slice(0, 2), ...visibleTurns.slice(-6)];
   }
 
   const hostLabel = host.label || host.sshAlias;
@@ -250,14 +270,14 @@ export async function readRemoteThread(host, params = {}) {
   const formattedCitation = formatThreadCitation(threadMeta, selectedTurns, {
     mode,
     maxChars,
-    totalTurns: allTurns.length,
+    totalTurns,
     links,
   });
 
   return {
     thread: threadMeta,
     memorySummary: raw.thread?.memorySummary || '',
-    totalTurns: allTurns.length,
+    totalTurns,
     turns: selectedTurns,
     links,
     formattedCitation,
@@ -331,7 +351,8 @@ export async function searchRemoteHost(host, params = {}) {
 }
 
 /**
- * Resolve host object from flexible user identifier (hostId, sshAlias, or label).
+ * Resolve host object from flexible user identifier (hostId, sshAlias, label, or alias),
+ * matching in strict specificity order so distinct routes never cross-match.
  */
 export function resolveHost(dataDir, hostQuery, options = {}) {
   if (!hostQuery || hostQuery === 'local') return null;
@@ -339,13 +360,11 @@ export function resolveHost(dataDir, hostQuery, options = {}) {
   const q = String(hostQuery).trim().toLowerCase();
   const all = [...reg.hosts, ...reg.available];
   return (
-    all.find(
-      (h) =>
-        h.id.toLowerCase() === q ||
-        h.sshAlias.toLowerCase() === q ||
-        h.label.toLowerCase() === q ||
-        (h.aliases || []).some((a) => a.toLowerCase() === q)
-    ) || null
+    all.find((h) => h.id.toLowerCase() === q) ||
+    all.find((h) => h.sshAlias.toLowerCase() === q) ||
+    all.find((h) => h.label.toLowerCase() === q) ||
+    all.find((h) => (h.aliases || []).some((a) => a.toLowerCase() === q)) ||
+    null
   );
 }
 
@@ -499,7 +518,7 @@ sys.stdout.write(json.dumps({
  * Scheme B: 1-click deploy self-contained `cross-threads` plugin + Codex MCP
  * to any SSH remote host cleanly and idempotently.
  */
-export async function deployRemoteHost(host, { pluginRootDir, dataDir = '' }) {
+export async function deployRemoteHost(host, { pluginRootDir, dataDir = '', indexOptions = {} }) {
   const requiredFiles = [
     'dist/server.mjs',
     'dist/app.html',
@@ -531,20 +550,24 @@ export async function deployRemoteHost(host, { pluginRootDir, dataDir = '' }) {
   const result = JSON.parse(stdout.trim());
 
   if (result.ok) {
-    upsertManagedHost(dataDir, {
-      id: host.id,
-      sshAlias: host.sshAlias,
-      label: host.label,
-      enabled: true,
-      remotePluginVersion: version,
-      remoteCodexConfigured: Boolean(result.codexConfigured),
-      lastError: '',
-    });
+    upsertManagedHost(
+      dataDir,
+      {
+        id: host.id,
+        sshAlias: host.sshAlias,
+        label: host.label,
+        enabled: true,
+        remotePluginVersion: version,
+        remoteCodexConfigured: Boolean(result.codexConfigured),
+        lastError: '',
+      },
+      indexOptions
+    );
   }
   return { ...result, version };
 }
 
-export async function uninstallRemoteHost(host, { dataDir = '' } = {}) {
+export async function uninstallRemoteHost(host, { dataDir = '', indexOptions = {} } = {}) {
   const payloadJson = JSON.stringify({ mode: 'uninstall' });
   const pyB64 = Buffer.from(REMOTE_INSTALL_PY, 'utf8').toString('base64');
   const remoteCmd = `python3 -c "import base64; exec(base64.b64decode('${pyB64}').decode('utf-8'))"`;
@@ -552,14 +575,18 @@ export async function uninstallRemoteHost(host, { dataDir = '' } = {}) {
   const result = JSON.parse(stdout.trim());
 
   if (result.ok) {
-    upsertManagedHost(dataDir, {
-      id: host.id,
-      sshAlias: host.sshAlias,
-      label: host.label,
-      enabled: host.enabled,
-      remotePluginVersion: '',
-      remoteCodexConfigured: false,
-    });
+    upsertManagedHost(
+      dataDir,
+      {
+        id: host.id,
+        sshAlias: host.sshAlias,
+        label: host.label,
+        enabled: host.enabled,
+        remotePluginVersion: '',
+        remoteCodexConfigured: false,
+      },
+      indexOptions
+    );
   }
   return result;
 }

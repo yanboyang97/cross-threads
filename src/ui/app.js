@@ -5,6 +5,11 @@ import {
 } from '@modelcontextprotocol/ext-apps';
 import { z } from 'zod';
 import { extractThreadLinks, formatThreadLinksSection, getPathDirname } from '../links.mjs';
+import {
+  buildReadThreadPointerPrompt,
+  createLatestRequestGuard,
+  runGuardedThreadOpen,
+} from './controller.js';
 import { escapeHtml, renderMarkdown } from './markdown.js';
 
 const GENERAL_KEY = '__general__';
@@ -12,6 +17,9 @@ const INITIAL_SHOW_PER_PROJECT = 10;
 const ToggleAuxPaneResultSchema = z.object({ isError: z.boolean().optional() }).passthrough();
 
 const mcpApp = new App({ name: 'Cross Threads', version: '0.4.1' }, {}, { autoResize: false });
+const detailReqGuard = createLatestRequestGuard();
+const listReqGuard = createLatestRequestGuard();
+const fileReqGuard = createLatestRequestGuard();
 
 const state = {
   version: '0.4.1',
@@ -963,6 +971,8 @@ function formatFileSize(bytes) {
 }
 
 function closeDetail() {
+  detailReqGuard.invalidate();
+  state.loadingDetail = false;
   state.selectedUid = '';
   state.detail = null;
   state.threadHistory = [];
@@ -1200,6 +1210,7 @@ function applyPanelPayload(payload) {
 }
 
 async function fetchList({ deepSearch = false, persist = false } = {}) {
+  const reqToken = listReqGuard.next();
   state.loadingList = true;
   if (persist) persistPrefs();
   try {
@@ -1209,49 +1220,31 @@ async function fetchList({ deepSearch = false, persist = false } = {}) {
       deepSearch,
       limit: 200,
     });
+    if (!listReqGuard.isCurrent(reqToken)) return;
     state.loadingList = false;
     applyPanelPayload(res.structuredContent);
   } catch (err) {
+    if (!listReqGuard.isCurrent(reqToken)) return;
     state.loadingList = false;
     showToast('读取失败: ' + (err?.message || err));
   }
 }
 
 async function openThread(thread, { preserveHistory = false } = {}) {
-  if (!preserveHistory) {
-    state.threadHistory = [];
-  }
-  const hostId = thread.hostId || 'local';
-  const uid = thread.uid || (hostId !== 'local' ? `ssh:${hostId}:${thread.source || 'agy'}:${thread.id}` : `${thread.source || 'agy'}:${thread.id}`);
-  state.selectedUid = uid;
-  state.checkedTurns.clear();
-  state.selectMode = false;
-  state.linksDrawerOpen = false;
-  state.loadingDetail = true;
-  state.detail = null;
-  renderTree();
-  renderDetail();
-
-  try {
-    const res = await callTool('app_read_thread', {
-      hostId,
-      source: thread.source || undefined,
-      id: thread.id,
-      includeCommentary: state.includeCommentary,
-      mode: 'full',
-      maxChars: 36000,
-    });
-    state.loadingDetail = false;
-    state.detail = res.structuredContent;
-    if (state.detail?.thread?.uid) {
-      state.selectedUid = state.detail.thread.uid;
-    }
-    renderTree();
-    renderDetail();
-  } catch (err) {
-    state.loadingDetail = false;
-    elChatInner.innerHTML = `<div class="empty-state"><div class="empty-title">读取失败</div><div class="empty-sub">${escapeHtml(err?.message || err)}</div></div>`;
-  }
+  await runGuardedThreadOpen({
+    state,
+    guard: detailReqGuard,
+    thread,
+    preserveHistory,
+    callReadThread: (args) => callTool('app_read_thread', args),
+    onStateChange: () => {
+      renderTree();
+      renderDetail();
+    },
+    onError: (err) => {
+      elChatInner.innerHTML = `<div class="empty-state"><div class="empty-title">读取失败</div><div class="empty-sub">${escapeHtml(err?.message || err)}</div></div>`;
+    },
+  });
 }
 
 async function openLinkedThread(source, threadId) {
@@ -1348,6 +1341,7 @@ async function openFileInAgySidePane(fileUri) {
 }
 
 function closeFileModal() {
+  fileReqGuard.invalidate();
   state.fileModal.open = false;
   state.fileModal.loading = false;
   state.fileModal.error = '';
@@ -1357,6 +1351,7 @@ function closeFileModal() {
 }
 
 async function openLinkedFile(opts = {}) {
+  const reqToken = fileReqGuard.next();
   const fm = state.fileModal;
   const curThread = state.detail?.thread;
   const hostId = opts.hostId || (fm.open ? fm.hostId : curThread?.hostId) || 'local';
@@ -1399,6 +1394,7 @@ async function openLinkedFile(opts = {}) {
       renderImage: Boolean(opts.renderImage),
       maxChars: opts.maxChars || 32000,
     });
+    if (!fileReqGuard.isCurrent(reqToken) || !fm.open) return;
     fm.loading = false;
     fm.data = res.structuredContent;
     if (typeof opts.mdAsSource !== 'boolean' && fm.data?.kind === 'markdown' && fm.data?.highlightStartLine) {
@@ -1407,6 +1403,7 @@ async function openLinkedFile(opts = {}) {
     fm.error = '';
     renderFileModal();
   } catch (err) {
+    if (!fileReqGuard.isCurrent(reqToken) || !fm.open) return;
     fm.loading = false;
     fm.data = null;
     fm.error = String(err?.message || err);
@@ -1901,7 +1898,6 @@ elSendRefBtn.addEventListener('click', async () => {
   const t = state.detail.thread;
   const { text } = buildSelectedCitation(state.detail, state.checkedTurns);
   const srcLabel = t.source === 'agy' ? 'AGY' : 'Codex';
-  const hostArg = t.hostId && t.hostId !== 'local' ? `host="${t.hostLabel}", ` : '';
 
   try {
     if (state.capabilities.message) {
@@ -1918,7 +1914,10 @@ elSendRefBtn.addEventListener('click', async () => {
       showToast(res?.isError ? '宿主拒绝了发送消息' : '已发送到当前对话');
     } else if (window.openai?.sendFollowupMessage) {
       await window.openai.sendFollowupMessage({
-        prompt: `请先调用 cross_threads 的 read_thread(${hostArg}source="${t.source}", id="${t.id}") 读取我在 ${srcLabel} 的历史对话「${t.title}」，简要对齐核心结论并等待我下一步指令。`,
+        prompt: buildReadThreadPointerPrompt(state.detail, state.checkedTurns, {
+          includeCommentary: state.includeCommentary,
+          suffix: '简要对齐核心结论并等待我下一步指令。',
+        }),
       });
       showToast('已发送到 Codex 对话');
     }
@@ -1936,14 +1935,9 @@ elCopyTextBtn.addEventListener('click', async () => {
 
 elCopyPtrBtn.addEventListener('click', async () => {
   if (!state.detail) return;
-  const t = state.detail.thread;
-  const srcLabel = t.source === 'agy' ? 'AGY' : 'Codex';
-  const hostArg = t.hostId && t.hostId !== 'local' ? `host="${t.hostLabel}", ` : '';
-  const turnsArg =
-    state.checkedTurns.size > 0
-      ? `, turnIndices=[${Array.from(state.checkedTurns).sort((a, b) => a - b).join(', ')}]`
-      : '';
-  const ptr = `请先调用 cross_threads 的 read_thread(${hostArg}source="${t.source}", id="${t.id}"${turnsArg}) 读取我在 ${srcLabel} 的历史对话「${t.title}」，然后结合其中结论继续：`;
+  const ptr = buildReadThreadPointerPrompt(state.detail, state.checkedTurns, {
+    includeCommentary: state.includeCommentary,
+  });
   const ok = await copyToClipboard(ptr);
   showToast(ok ? '已复制单行 MCP 引用指令' : '复制失败');
 });
@@ -1966,6 +1960,7 @@ async function boot() {
 
   mcpApp.ontoolresult = (result) => {
     receivedInitialResult = true;
+    listReqGuard.invalidate();
     state.loadingList = false;
     if (result?.structuredContent) {
       applyPanelPayload(result.structuredContent);

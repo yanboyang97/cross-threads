@@ -59,8 +59,14 @@ function replaceInlineDollarMath(input, stash) {
     }
 
     if (ch === '$') {
-      // Skip `$$` or trailing `$` or whitespace immediately after opening `$`
-      if (i + 1 >= len || input[i + 1] === '$' || /[\s\n\u0000]/.test(input[i + 1])) {
+      // Treat unclosed/literal `$$` as a unit so the second `$` never starts a bogus inline formula
+      if (i + 1 < len && input[i + 1] === '$') {
+        out += '$$';
+        i += 2;
+        continue;
+      }
+      // Skip trailing `$` or whitespace immediately after opening `$`
+      if (i + 1 >= len || /[\s\n\u0000]/.test(input[i + 1])) {
         out += ch;
         i++;
         continue;
@@ -340,6 +346,74 @@ function isTableSeparator(line) {
   return cells.length > 0 && cells.every((c) => /^:?-{2,}:?$/.test(c));
 }
 
+function matchClosedDollarMath(lines, startIdx) {
+  const line = lines[startIdx];
+  const singleDollarBlock = line.match(/^\s*\$\$\s*(.+?)\s*\$\$\s*$/);
+  if (singleDollarBlock && !singleDollarBlock[1].includes('$$')) {
+    return { tex: singleDollarBlock[1], nextIdx: startIdx + 1 };
+  }
+  const openDollarBlock = line.match(/^\s*\$\$\s*(.*)$/);
+  if (openDollarBlock && !openDollarBlock[1].includes('$$')) {
+    for (let k = startIdx + 1; k < lines.length; k++) {
+      if (/\$\$\s*$/.test(lines[k])) {
+        const mathLines = [];
+        if (openDollarBlock[1].trim()) mathLines.push(openDollarBlock[1]);
+        for (let m = startIdx + 1; m < k; m++) mathLines.push(lines[m]);
+        const tail = lines[k].replace(/\s*\$\$\s*$/, '');
+        if (tail.trim()) mathLines.push(tail);
+        return { tex: mathLines.join('\n'), nextIdx: k + 1 };
+      }
+    }
+  }
+  return null;
+}
+
+function matchClosedBracketMath(lines, startIdx) {
+  const line = lines[startIdx];
+  const singleBracketBlock = line.match(/^\s*\\\[\s*(.+?)\s*\\\]\s*$/);
+  if (singleBracketBlock && !singleBracketBlock[1].includes('\\]')) {
+    return { tex: singleBracketBlock[1], nextIdx: startIdx + 1 };
+  }
+  const openBracketBlock = line.match(/^\s*\\\[\s*(.*)$/);
+  if (openBracketBlock && !openBracketBlock[1].includes('\\]')) {
+    for (let k = startIdx + 1; k < lines.length; k++) {
+      if (/\\\]\s*$/.test(lines[k])) {
+        const mathLines = [];
+        if (openBracketBlock[1].trim()) mathLines.push(openBracketBlock[1]);
+        for (let m = startIdx + 1; m < k; m++) mathLines.push(lines[m]);
+        const tail = lines[k].replace(/\s*\\\]\s*$/, '');
+        if (tail.trim()) mathLines.push(tail);
+        return { tex: mathLines.join('\n'), nextIdx: k + 1 };
+      }
+    }
+  }
+  return null;
+}
+
+function isHorizontalRuleLine(line) {
+  return /^\s*([-*_])\s*\1\s*\1[\s\-*_]*$/.test(line);
+}
+
+function matchHeadingLine(line) {
+  const m = line.match(/^\s*(#{1,4})\s+(.+)$/);
+  if (!m || !m[2].trim()) return null;
+  return m;
+}
+
+function startsHandledBlock(lines, idx) {
+  const line = lines[idx];
+  if (!line || !line.trim()) return false;
+  if (/^\s*(`{3,}|~{3,})\s*([^\s`~]*)/.test(line)) return true;
+  if (matchClosedDollarMath(lines, idx) || matchClosedBracketMath(lines, idx)) return true;
+  if (isHorizontalRuleLine(line)) return true;
+  if (matchHeadingLine(line)) return true;
+  if (line.includes('|') && idx + 1 < lines.length && isTableSeparator(lines[idx + 1])) return true;
+  if (/^\s*>\s?/.test(line)) return true;
+  if (/^\s*[-*+]\s+/.test(line)) return true;
+  if (/^\s*\d+\.\s+/.test(line)) return true;
+  return false;
+}
+
 export function renderMarkdown(raw, options = {}) {
   if (!raw || typeof raw !== 'string') return '';
   const lines = raw.replace(/\r\n/g, '\n').split('\n');
@@ -347,6 +421,7 @@ export function renderMarkdown(raw, options = {}) {
   let i = 0;
 
   while (i < lines.length) {
+    const startI = i;
     const line = lines[i];
 
     // Blank line
@@ -376,70 +451,30 @@ export function renderMarkdown(raw, options = {}) {
     }
 
     // Display math block: $$ ... $$ (single-line or multi-line, only when properly closed)
-    const singleDollarBlock = line.match(/^\s*\$\$\s*(.+?)\s*\$\$\s*$/);
-    if (singleDollarBlock) {
-      html.push(renderMath(singleDollarBlock[1], true));
-      i++;
+    const dollarMath = matchClosedDollarMath(lines, i);
+    if (dollarMath) {
+      html.push(renderMath(dollarMath.tex, true));
+      i = dollarMath.nextIdx;
       continue;
-    }
-    const openDollarBlock = line.match(/^\s*\$\$\s*(.*)$/);
-    if (openDollarBlock && !openDollarBlock[1].includes('$$')) {
-      let closeIdx = -1;
-      for (let k = i + 1; k < lines.length; k++) {
-        if (/\$\$\s*$/.test(lines[k])) {
-          closeIdx = k;
-          break;
-        }
-      }
-      if (closeIdx > i) {
-        const mathLines = [];
-        if (openDollarBlock[1].trim()) mathLines.push(openDollarBlock[1]);
-        for (let k = i + 1; k < closeIdx; k++) mathLines.push(lines[k]);
-        const tail = lines[closeIdx].replace(/\s*\$\$\s*$/, '');
-        if (tail.trim()) mathLines.push(tail);
-        html.push(renderMath(mathLines.join('\n'), true));
-        i = closeIdx + 1;
-        continue;
-      }
     }
 
     // Display math block: \[ ... \] (single-line or multi-line, only when properly closed)
-    const singleBracketBlock = line.match(/^\s*\\\[\s*(.+?)\s*\\\]\s*$/);
-    if (singleBracketBlock) {
-      html.push(renderMath(singleBracketBlock[1], true));
-      i++;
+    const bracketMath = matchClosedBracketMath(lines, i);
+    if (bracketMath) {
+      html.push(renderMath(bracketMath.tex, true));
+      i = bracketMath.nextIdx;
       continue;
-    }
-    const openBracketBlock = line.match(/^\s*\\\[\s*(.*)$/);
-    if (openBracketBlock && !openBracketBlock[1].includes('\\]')) {
-      let closeIdx = -1;
-      for (let k = i + 1; k < lines.length; k++) {
-        if (/\\\]\s*$/.test(lines[k])) {
-          closeIdx = k;
-          break;
-        }
-      }
-      if (closeIdx > i) {
-        const mathLines = [];
-        if (openBracketBlock[1].trim()) mathLines.push(openBracketBlock[1]);
-        for (let k = i + 1; k < closeIdx; k++) mathLines.push(lines[k]);
-        const tail = lines[closeIdx].replace(/\s*\\\]\s*$/, '');
-        if (tail.trim()) mathLines.push(tail);
-        html.push(renderMath(mathLines.join('\n'), true));
-        i = closeIdx + 1;
-        continue;
-      }
     }
 
     // Horizontal rule
-    if (/^\s*([-*_])\s*\1\s*\1[\s\-*_]*$/.test(line)) {
+    if (isHorizontalRuleLine(line)) {
       html.push('<hr class="md-hr" />');
       i++;
       continue;
     }
 
     // Heading (with special handling for Codex `## filename: /abs/path` attached file headers)
-    const headingMatch = line.match(/^\s*(#{1,4})\s+(.+)$/);
+    const headingMatch = matchHeadingLine(line);
     if (headingMatch) {
       const level = headingMatch[1].length;
       const headingBody = headingMatch[2].trim();
@@ -515,18 +550,18 @@ export function renderMarkdown(raw, options = {}) {
       continue;
     }
 
-    // Paragraph (collect consecutive plain lines)
-    const paraLines = [];
-    while (
-      i < lines.length &&
-      lines[i].trim() &&
-      !/^\s*(#{1,4}\s+|[-*+]\s+|\d+\.\s+|>\s?|(`{3,}|~{3,})|\$\$|\\\[|([-*_])\s*\4\s*\4)/.test(lines[i])
-    ) {
-      if (lines[i].includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1])) break;
+    // Paragraph (always consume at least the current line so the outer loop strictly advances)
+    const paraLines = [lines[i]];
+    i++;
+    while (i < lines.length && lines[i].trim() && !startsHandledBlock(lines, i)) {
       paraLines.push(lines[i]);
       i++;
     }
     html.push(`<p class="md-p">${renderInline(paraLines.join('\n'), options).replace(/\n/g, '<br/>')}</p>`);
+
+    if (i <= startI) {
+      i = startI + 1;
+    }
   }
 
   return html.join('\n');

@@ -13,12 +13,48 @@ export const GENERAL_PROJECT_KEY = '__general__';
 
 /**
  * Build a unified index of projects and threads across Antigravity 2.0 and Codex Desktop.
+ * Supports targeted `options.source` ("agy" | "codex" | "all") and isolates reader failures
+ * so an error in one database never blocks the other healthy data source.
  */
 export function buildUnifiedIndex(options = {}) {
-  const agyProjects = readAgyProjects(options);
-  const codexProjects = readCodexProjects(options);
-  const agyThreads = readAgyThreads(options);
-  const codexThreads = readCodexThreads(options);
+  const requestedSource =
+    options.source === 'agy' || options.source === 'codex' ? options.source : 'all';
+  const includeAgy = requestedSource === 'all' || requestedSource === 'agy';
+  const includeCodex = requestedSource === 'all' || requestedSource === 'codex';
+
+  const errors = {};
+  let agyProjects = [];
+  let agyThreads = [];
+  let codexProjects = [];
+  let codexThreads = [];
+
+  if (includeAgy) {
+    try {
+      agyProjects = readAgyProjects(options);
+    } catch (err) {
+      errors.agy = String(err?.message || err);
+    }
+    try {
+      agyThreads = readAgyThreads(options);
+    } catch (err) {
+      const msg = String(err?.message || err);
+      errors.agy = errors.agy ? `${errors.agy}; ${msg}` : msg;
+    }
+  }
+
+  if (includeCodex) {
+    try {
+      codexProjects = readCodexProjects(options);
+    } catch (err) {
+      errors.codex = String(err?.message || err);
+    }
+    try {
+      codexThreads = readCodexThreads(options);
+    } catch (err) {
+      const msg = String(err?.message || err);
+      errors.codex = errors.codex ? `${errors.codex}; ${msg}` : msg;
+    }
+  }
 
   // Map normalized root pathKey -> unified project object
   const projectMap = new Map();
@@ -146,6 +182,7 @@ export function buildUnifiedIndex(options = {}) {
   return {
     projects,
     threads: allThreads,
+    errors,
     stats: {
       totalProjects: projects.length,
       sharedProjects: projects.filter((p) => p.key !== GENERAL_PROJECT_KEY && p.isShared).length,
@@ -201,14 +238,15 @@ export function matchProjectKey(projects, projectFilter) {
 }
 
 export function listUnifiedThreads(params = {}, options = {}) {
+  const source = params.source === 'agy' || params.source === 'codex' ? params.source : 'all';
   const index = buildUnifiedIndex({
     ...options,
+    source,
     includeArchived: Boolean(params.includeArchived),
     includeSubagents: Boolean(params.includeSubagents),
   });
 
   const resolvedProjectKey = params.project ? matchProjectKey(index.projects, params.project) : '';
-  const source = params.source && params.source !== 'all' ? params.source : 'all';
   const query = (params.query || '').trim().toLowerCase();
   const limit = Math.min(Math.max(Number(params.limit) || 60, 1), 200);
 
@@ -242,6 +280,7 @@ export function listUnifiedThreads(params = {}, options = {}) {
     activeProjectKey: resolvedProjectKey,
     threads: filtered.slice(0, limit),
     totalMatching: filtered.length,
+    errors: index.errors,
     stats: index.stats,
   };
 }
@@ -272,6 +311,7 @@ export function readUnifiedThread(params = {}, options = {}) {
 
   const index = buildUnifiedIndex({
     ...options,
+    source: source === 'agy' || source === 'codex' ? source : 'all',
     includeArchived: true,
     includeSubagents: true,
   });
@@ -284,7 +324,9 @@ export function readUnifiedThread(params = {}, options = {}) {
     throw new Error('Missing required parameters: source ("agy" | "codex") and id');
   }
 
-  const includeCommentary = params.includeCommentary !== false;
+  const hasExplicitTurnIndices = Array.isArray(params.turnIndices) && params.turnIndices.length > 0;
+  const includeCommentary =
+    params.includeCommentary !== undefined ? Boolean(params.includeCommentary) : true;
   const transcript =
     resolvedSource === 'agy'
       ? readAgyTranscript(id, { ...options, includeCommentary })
@@ -295,7 +337,7 @@ export function readUnifiedThread(params = {}, options = {}) {
   const maxChars = Math.min(Math.max(Number(params.maxChars) || 32000, 1000), 120000);
 
   let selectedTurns = allTurns;
-  if (Array.isArray(params.turnIndices) && params.turnIndices.length > 0) {
+  if (hasExplicitTurnIndices) {
     const set = new Set(params.turnIndices.map((n) => Number(n)));
     selectedTurns = allTurns.filter((t) => set.has(t.index));
   } else if (mode === 'recent') {

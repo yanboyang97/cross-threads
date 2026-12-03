@@ -227,7 +227,7 @@ export function readAgyTranscript(conversationId, options = {}) {
 
   const raw = fs.readFileSync(chosenPath, 'utf8');
   const lines = raw.split(/\r?\n/);
-  const turns = [];
+  const canonicalTurns = [];
   let pendingTools = new Map();
 
   for (const line of lines) {
@@ -244,8 +244,8 @@ export function readAgyTranscript(conversationId, options = {}) {
       const text = cleanAgyUserPrompt(obj.content || '');
       if (text) {
         pendingTools = new Map();
-        turns.push({
-          index: turns.length,
+        canonicalTurns.push({
+          index: canonicalTurns.length,
           role: 'user',
           timestamp: ts,
           text,
@@ -264,13 +264,10 @@ export function readAgyTranscript(conversationId, options = {}) {
         // When a PLANNER_RESPONSE emits text alongside tool_calls (e.g. update_steps progress blurbs),
         // classify it as 'commentary' so normal reading shows only real final replies unless toggled.
         const phase = hasTools ? 'commentary' : 'final';
-        if (!includeCommentary && phase === 'commentary') {
-          continue;
-        }
         const toolsUsed = Array.from(pendingTools.entries()).map(([name, count]) => ({ name, count }));
         pendingTools = new Map();
-        turns.push({
-          index: turns.length,
+        canonicalTurns.push({
+          index: canonicalTurns.length,
           role: 'assistant',
           phase,
           timestamp: ts,
@@ -282,8 +279,37 @@ export function readAgyTranscript(conversationId, options = {}) {
     }
   }
 
+  let turns = canonicalTurns;
+  if (!includeCommentary) {
+    turns = [];
+    let carriedTools = new Map();
+    for (const turn of canonicalTurns) {
+      if (turn.role === 'user') {
+        carriedTools = new Map();
+        turns.push(turn);
+      } else if (turn.phase === 'commentary') {
+        for (const tool of turn.toolsUsed || []) {
+          carriedTools.set(tool.name, (carriedTools.get(tool.name) || 0) + (tool.count || 1));
+        }
+      } else if (carriedTools.size > 0) {
+        const merged = new Map(carriedTools);
+        for (const tool of turn.toolsUsed || []) {
+          merged.set(tool.name, (merged.get(tool.name) || 0) + (tool.count || 1));
+        }
+        carriedTools = new Map();
+        turns.push({
+          ...turn,
+          toolsUsed: Array.from(merged.entries()).map(([name, count]) => ({ name, count })),
+        });
+      } else {
+        turns.push(turn);
+      }
+    }
+  }
+
   return {
     turns,
+    canonicalTotalTurns: canonicalTurns.length,
     filePath: normalizeFsPath(chosenPath),
   };
 }

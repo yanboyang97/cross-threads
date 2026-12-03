@@ -414,7 +414,12 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
           }
         } else {
           try {
-            const idx = buildUnifiedIndex({ ...indexOptions, includeArchived: true, includeSubagents: true });
+            const idx = buildUnifiedIndex({
+              ...indexOptions,
+              source: parsed.source || 'all',
+              includeArchived: true,
+              includeSubagents: true,
+            });
             const found = idx.threads.find(
               (t) => t.id === parsed.id && (!parsed.source || t.source === parsed.source)
             );
@@ -606,7 +611,7 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
         if (hostFilter !== 'all') {
           const h = resolveHost(dataDir, hostFilter, indexOptions);
           if (h && !loadHostCache(dataDir, h.id)) {
-            await syncRemoteHost(h, { dataDir, includeArchived: Boolean(args.includeArchived) });
+            await syncRemoteHost(h, { dataDir, includeArchived: Boolean(args.includeArchived), indexOptions });
           }
         }
         const { remoteGroups } = collectCachedRemoteData(
@@ -723,6 +728,10 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
     },
     async (args) => {
       const parsed = parseThreadIdentifier(args);
+      const hasExplicitTurns = Array.isArray(args.turnIndices) && args.turnIndices.length > 0;
+      const effectiveIncludeCommentary =
+        args.includeCommentary !== undefined ? args.includeCommentary : hasExplicitTurns;
+
       if (!localOnly && parsed.host && parsed.host !== 'local') {
         const hostObj = resolveHost(dataDir, parsed.host, indexOptions);
         if (!hostObj) {
@@ -732,7 +741,7 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
           ...args,
           source: parsed.source || undefined,
           id: parsed.id,
-          includeCommentary: args.includeCommentary ?? false,
+          includeCommentary: effectiveIncludeCommentary,
           maxChars: args.maxChars || 24000,
         });
         return {
@@ -752,7 +761,7 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
           ...args,
           source: parsed.source || undefined,
           id: parsed.id,
-          includeCommentary: args.includeCommentary ?? false,
+          includeCommentary: effectiveIncludeCommentary,
           maxChars: args.maxChars || 24000,
         },
         indexOptions
@@ -852,7 +861,7 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
         if (action === 'add') {
           const reg = upsertManagedHost(dataDir, { sshAlias: args.host, label: args.label, enabled: true }, indexOptions);
           const added = resolveHost(dataDir, args.host, indexOptions);
-          const syncRes = added ? await syncRemoteHost(added, { dataDir }) : null;
+          const syncRes = added ? await syncRemoteHost(added, { dataDir, indexOptions }) : null;
           return {
             content: [{ type: 'text', text: `已接入远端主机 ${args.host}。${syncRes?.ok ? `已同步 ${syncRes.data.threads.length} 条对话。` : `首次同步提示: ${syncRes?.error || '待同步'}`}` }],
             structuredContent: { registry: reg, sync: syncRes },
@@ -869,7 +878,7 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
         if (!hostObj) throw new Error(`未找到 SSH 主机: ${args.host}（请先用 action="add" 添加或检查 ~/.ssh/config）`);
 
         if (action === 'sync') {
-          const syncRes = await syncRemoteHost(hostObj, { dataDir });
+          const syncRes = await syncRemoteHost(hostObj, { dataDir, indexOptions });
           return {
             content: [{ type: 'text', text: syncRes.ok ? `已同步 ${hostObj.label}：${syncRes.data.projects.length} 个项目，${syncRes.data.threads.length} 条对话。` : `同步失败 (${hostObj.label})：${syncRes.error}` }],
             structuredContent: syncRes,
@@ -877,7 +886,7 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
         }
 
         if (action === 'deploy') {
-          const res = await deployRemoteHost(hostObj, { pluginRootDir, dataDir });
+          const res = await deployRemoteHost(hostObj, { pluginRootDir, dataDir, indexOptions });
           return {
             content: [{ type: 'text', text: res.ok ? `已在远端 ${hostObj.label} 部署 Cross Threads v${res.version}（Node ${res.nodeVersion}，Codex MCP: ${res.codexConfigured ? '已接入' : '未检测到 ~/.codex'}）。` : `远端部署失败 (${hostObj.label})：${res.error || res.smokeOutput}` }],
             structuredContent: res,
@@ -885,7 +894,7 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
         }
 
         if (action === 'uninstall') {
-          const res = await uninstallRemoteHost(hostObj, { dataDir });
+          const res = await uninstallRemoteHost(hostObj, { dataDir, indexOptions });
           return {
             content: [{ type: 'text', text: `已从远端 ${hostObj.label} 卸载 Cross Threads：${(res.removed || []).join(', ') || '无残留'}。` }],
             structuredContent: res,
@@ -952,6 +961,10 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
     },
     async (args) => {
       const parsed = parseThreadIdentifier(args);
+      const hasExplicitTurns = Array.isArray(args.turnIndices) && args.turnIndices.length > 0;
+      const effectiveIncludeCommentary =
+        args.includeCommentary !== undefined ? args.includeCommentary : hasExplicitTurns;
+
       if (!localOnly && parsed.host && parsed.host !== 'local') {
         const hostObj = resolveHost(dataDir, parsed.host, indexOptions);
         if (!hostObj) throw new Error(`未找到远端主机: ${parsed.host}`);
@@ -959,7 +972,7 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
           ...args,
           source: parsed.source || undefined,
           id: parsed.id,
-          includeCommentary: args.includeCommentary ?? false,
+          includeCommentary: effectiveIncludeCommentary,
           maxChars: args.maxChars || 36000,
         });
         return {
@@ -980,7 +993,7 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
           ...args,
           source: parsed.source || undefined,
           id: parsed.id,
-          includeCommentary: args.includeCommentary ?? false,
+          includeCommentary: effectiveIncludeCommentary,
           maxChars: args.maxChars || 36000,
         },
         indexOptions
@@ -1065,7 +1078,7 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
       }
       const hostObj = resolveHost(dataDir, args.hostId, indexOptions);
       if (!hostObj) throw new Error(`未找到主机: ${args.hostId}`);
-      const syncRes = await syncRemoteHost(hostObj, { dataDir });
+      const syncRes = await syncRemoteHost(hostObj, { dataDir, indexOptions });
       const payload = buildPanelStatePayload({});
       return {
         content: [{ type: 'text', text: syncRes.ok ? `Synced ${hostObj.label}` : `Sync failed: ${syncRes.error}` }],
@@ -1102,23 +1115,23 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
       if (args.action === 'add' || args.action === 'update') {
         upsertManagedHost(
           dataDir,
-          { id: args.hostId, sshAlias: args.sshAlias || args.hostId, label: args.label, enabled: args.enabled !== false },
+          { id: args.hostId, sshAlias: args.sshAlias || undefined, label: args.label, enabled: args.enabled !== false },
           indexOptions
         );
         const h = resolveHost(dataDir, args.hostId || args.sshAlias, indexOptions);
         if (h && args.action === 'add') {
-          actionResult = await syncRemoteHost(h, { dataDir });
+          actionResult = await syncRemoteHost(h, { dataDir, indexOptions });
         }
       } else if (args.action === 'remove') {
         removeManagedHost(dataDir, args.hostId || args.sshAlias, indexOptions);
       } else if (args.action === 'deploy') {
         const h = resolveHost(dataDir, args.hostId || args.sshAlias, indexOptions);
         if (!h) throw new Error('未找到目标主机');
-        actionResult = await deployRemoteHost(h, { pluginRootDir, dataDir });
+        actionResult = await deployRemoteHost(h, { pluginRootDir, dataDir, indexOptions });
       } else if (args.action === 'uninstall') {
         const h = resolveHost(dataDir, args.hostId || args.sshAlias, indexOptions);
         if (!h) throw new Error('未找到目标主机');
-        actionResult = await uninstallRemoteHost(h, { dataDir });
+        actionResult = await uninstallRemoteHost(h, { dataDir, indexOptions });
       }
 
       const panel = buildPanelStatePayload({});

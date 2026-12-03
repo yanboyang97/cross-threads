@@ -181,13 +181,15 @@ def clean_codex_user(text):
         repl_qa,
         s,
     )
+    if re.search(r"<INSTRUCTIONS\b", s, flags=re.IGNORECASE):
+        s = re.sub(r"^\s*#\s*AGENTS\.md instructions for [^\r\n]*\r?\n*", "", s, flags=re.IGNORECASE)
     block_tags = (
         "environment_context", "app-context", "INSTRUCTIONS", "user_instructions",
         "permissions", "collaboration_mode", "turn_aborted", "skill",
         "skills_instructions", "system-reminder", "attached_files", "ide_context", "context",
     )
     for tag in block_tags:
-        s = re.sub(r"<" + tag + r"\b[^>]*>[\s\S]*?</" + tag + r">", "", s, flags=re.IGNORECASE)
+        s = re.sub(r"<" + tag + r"\b[^>]*>[\s\S]*?</" + tag + r"(?:\s+[^>]*)?>", "", s, flags=re.IGNORECASE)
     s = re.sub(u"\ue200[^\ue201]*\ue201", "", s)
     return re.sub(r"\n{3,}", "\n\n", s).strip()
 
@@ -197,6 +199,42 @@ def clean_codex_agent(text):
         return ""
     s = re.sub(u"\ue200[^\ue201]*\ue201", "", text)
     return re.sub(r"\n{3,}", "\n\n", s).strip()
+
+
+def normalize_codex_phase(phase):
+    p = str(phase or "").strip().lower()
+    if p == "commentary":
+        return "commentary"
+    if p == "plan":
+        return "plan"
+    return "final"
+
+
+def filter_canonical_turns(canonical_turns, include_commentary):
+    if include_commentary:
+        return canonical_turns
+    visible = []
+    carried_tools = {}
+    for turn in canonical_turns:
+        if turn.get("role") == "user":
+            carried_tools = {}
+            visible.append(turn)
+        elif turn.get("phase") == "commentary":
+            for tl in turn.get("toolsUsed") or []:
+                nm = tl.get("name") or "tool"
+                carried_tools[nm] = carried_tools.get(nm, 0) + int(tl.get("count") or 1)
+        elif carried_tools:
+            merged = dict(carried_tools)
+            for tl in turn.get("toolsUsed") or []:
+                nm = tl.get("name") or "tool"
+                merged[nm] = merged.get(nm, 0) + int(tl.get("count") or 1)
+            carried_tools = {}
+            copy_t = dict(turn)
+            copy_t["toolsUsed"] = [{"name": k, "count": v} for k, v in merged.items()]
+            visible.append(copy_t)
+        else:
+            visible.append(turn)
+    return visible
 
 
 def is_quick_chat(p):
@@ -378,10 +416,11 @@ def read_codex_data(include_archived=False, include_subagents=False):
 def build_index(args):
     inc_arch = bool(args.get("includeArchived"))
     inc_sub = bool(args.get("includeSubagents"))
+    src_filter = args.get("source") or "all"
     label_hints = args.get("projectLabelHints") or {}
 
-    agy_projs, agy_threads = read_agy_threads(inc_arch, inc_sub)
-    codex_projs, codex_threads = read_codex_data(inc_arch, inc_sub)
+    agy_projs, agy_threads = read_agy_threads(inc_arch, inc_sub) if src_filter in ("all", "agy") else ([], [])
+    codex_projs, codex_threads = read_codex_data(inc_arch, inc_sub) if src_filter in ("all", "codex") else ([], [])
 
     proj_map = {}
 
@@ -512,7 +551,7 @@ def read_agy_turns(cid, include_commentary=False):
     chosen = full if os.path.isfile(full) else (comp if os.path.isfile(comp) else "")
     if not chosen:
         return []
-    turns = []
+    canonical_turns = []
     pending_tools = {}
     with open(chosen, "r", encoding="utf-8", errors="replace") as f:
         for line in f:
@@ -528,7 +567,7 @@ def read_agy_turns(cid, include_commentary=False):
                 txt = clean_agy_user(obj.get("content") or "")
                 if txt:
                     pending_tools = {}
-                    turns.append({"index": len(turns), "role": "user", "timestamp": ts, "text": txt})
+                    canonical_turns.append({"index": len(canonical_turns), "role": "user", "timestamp": ts, "text": txt})
             elif tp == "PLANNER_RESPONSE":
                 tcs = obj.get("tool_calls") or []
                 has_tools = isinstance(tcs, list) and len(tcs) > 0
@@ -540,19 +579,25 @@ def read_agy_turns(cid, include_commentary=False):
                 txt = raw_c.strip() if isinstance(raw_c, str) else ""
                 if txt:
                     phase = "commentary" if has_tools else "final"
-                    if not include_commentary and phase == "commentary":
-                        continue
                     tools_used = [{"name": k, "count": v} for k, v in pending_tools.items()]
                     pending_tools = {}
-                    turns.append({
-                        "index": len(turns),
+                    canonical_turns.append({
+                        "index": len(canonical_turns),
                         "role": "assistant",
                         "phase": phase,
                         "timestamp": ts,
                         "text": txt,
                         "toolsUsed": tools_used,
                     })
-    return turns
+    return filter_canonical_turns(canonical_turns, include_commentary)
+
+
+def format_image_attachment(img_path):
+    if isinstance(img_path, str) and img_path.strip():
+        clean_p = uri_to_path(img_path.strip())
+        name = basename_pretty(clean_p) or "图片附件"
+        return "[图片附件: " + name + "](<" + clean_p + ">)"
+    return "[图片附件]"
 
 
 def extract_codex_user_blocks(content):
@@ -568,80 +613,183 @@ def extract_codex_user_blocks(content):
                 parts.append(t)
         elif isinstance(b, dict):
             bt = b.get("type")
-            if bt in ("text", "input_text") and isinstance(b.get("text"), str):
+            if bt in ("text", "Text", "input_text") and isinstance(b.get("text"), str):
                 t = clean_codex_user(b["text"])
                 if t:
                     parts.append(t)
-            elif bt in ("localImage", "input_image"):
+            elif bt in ("localImage", "LocalImage", "local_image", "input_image", "image"):
                 img_path = b.get("path") or b.get("file_path") or b.get("image_path") or ""
-                if isinstance(img_path, str) and img_path.strip():
-                    clean_p = uri_to_path(img_path.strip())
-                    name = basename_pretty(clean_p) or "图片附件"
-                    parts.append("[图片附件: " + name + "](<" + clean_p + ">)")
-                else:
-                    parts.append("[图片附件]")
+                parts.append(format_image_attachment(img_path))
     return "\n".join(parts).strip()
 
 
-def read_codex_turns(tid, include_commentary=False):
-    hdb = os.path.join(CODEX_DIR, "thread_history_1.sqlite")
+def extract_codex_user_event_text(pl):
+    if not isinstance(pl, dict):
+        return ""
+    parts = []
+    if isinstance(pl.get("message"), str):
+        t = clean_codex_user(pl["message"])
+        if t:
+            parts.append(t)
+    elif pl.get("content") is not None:
+        t = extract_codex_user_blocks(pl.get("content"))
+        if t:
+            parts.append(t)
+    local_images = pl.get("local_images")
+    if not isinstance(local_images, list):
+        local_images = pl.get("localImages") if isinstance(pl.get("localImages"), list) else []
+    for img in local_images:
+        img_p = img if isinstance(img, str) else (img.get("path") if isinstance(img, dict) else "")
+        parts.append(format_image_attachment(img_p))
+    if not local_images and isinstance(pl.get("images"), list):
+        for img in pl.get("images"):
+            is_local = isinstance(img, str) and not img.startswith("data:") and not img.startswith("http")
+            parts.append(format_image_attachment(img if is_local else ""))
+    return "\n".join(parts).strip()
+
+
+def extract_codex_agent_text(obj):
+    if not isinstance(obj, dict):
+        return ""
+    if isinstance(obj.get("message"), str):
+        return clean_codex_agent(obj["message"])
+    if isinstance(obj.get("text"), str):
+        return clean_codex_agent(obj["text"])
+    content = obj.get("content")
+    if isinstance(content, list):
+        parts = []
+        for c in content:
+            if isinstance(c, str):
+                t = clean_codex_agent(c)
+                if t:
+                    parts.append(t)
+            elif isinstance(c, dict) and c.get("type") in ("output_text", "text", "Text") and isinstance(c.get("text"), str):
+                t = clean_codex_agent(c["text"])
+                if t:
+                    parts.append(t)
+        return "\n".join(parts).strip()
+    return ""
+
+
+def is_history_db_complete_for_rollout(hdb, tid, rpath):
+    if not rpath or not os.path.isfile(rpath):
+        return True
+    try:
+        file_size = os.path.getsize(rpath)
+    except Exception:
+        return True
+    if file_size == 0:
+        return True
+    if not os.path.isfile(hdb):
+        return False
+
+    tables = ro_query(hdb, "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+    tnames = [str(r.get("name") or "") for r in tables]
+    cands = [n for n in tnames if n == "thread_history_projection_state"] + [
+        n for n in tnames if n != "thread_history_projection_state" and re.search(r"projection|cursor|state", n, re.I)
+    ]
+    for tbl in cands:
+        if not re.match(r"^[A-Za-z0-9_]+$", tbl):
+            continue
+        cols = [str(c.get("name") or "") for c in ro_query(hdb, "PRAGMA table_info(" + tbl + ")")]
+        cset = set(cols)
+        if "thread_id" not in cset:
+            continue
+        offset_col = next((c for c in ("next_rollout_byte_offset", "rollout_byte_offset", "byte_offset", "projected_byte_offset") if c in cset), None)
+        if not offset_col:
+            continue
+        sel = [offset_col]
+        path_col = next((c for c in ("rollout_path", "source_rollout_path") if c in cset), None)
+        status_col = next((c for c in ("status", "state") if c in cset), None)
+        err_col = next((c for c in ("error", "last_error", "projection_error") if c in cset), None)
+        if path_col:
+            sel.append(path_col)
+        if status_col:
+            sel.append(status_col)
+        if err_col:
+            sel.append(err_col)
+        rows = ro_query(hdb, "SELECT " + ", ".join(sel) + " FROM " + tbl + " WHERE thread_id = ?", (tid,))
+        if not rows:
+            return False
+        row = rows[0]
+        try:
+            off = int(row.get(offset_col))
+        except Exception:
+            return False
+        if off != file_size:
+            return False
+        if path_col and row.get(path_col):
+            if uri_to_path(str(row.get(path_col))) != uri_to_path(rpath):
+                return False
+        if status_col and row.get(status_col):
+            if str(row.get(status_col)).strip().lower() in ("error", "failed", "stalled", "corrupt", "incomplete"):
+                return False
+        if err_col and str(row.get(err_col) or "").strip():
+            return False
+        return True
+    return False
+
+
+def read_codex_canonical_from_history_db(hdb, tid):
     rows = ro_query(
         hdb,
         "SELECT item_type, item_json, created_at_ms FROM thread_items WHERE thread_id = ? ORDER BY rollout_ordinal ASC",
         (tid,),
     )
-    if rows:
-        turns = []
-        pending_tools = {}
-        for r in rows:
-            try:
-                item = json.loads(r.get("item_json") or "{}")
-            except Exception:
-                continue
-            it = r.get("item_type")
-            ts = safe_time_ms(r.get("created_at_ms"))
-            if it == "userMessage":
-                txt = extract_codex_user_blocks(item.get("content"))
-                if txt:
-                    pending_tools = {}
-                    turns.append({"index": len(turns), "role": "user", "timestamp": ts, "text": txt})
-            elif it == "agentMessage":
-                txt = clean_codex_agent(item.get("text") or "")
-                phase = item.get("phase") or "final"
-                if not txt or (not include_commentary and phase == "commentary"):
-                    continue
-                tools_used = [{"name": k, "count": v} for k, v in pending_tools.items()]
+    if not rows:
+        return None
+    canonical_turns = []
+    pending_tools = {}
+    for r in rows:
+        try:
+            item = json.loads(r.get("item_json") or "{}")
+        except Exception:
+            continue
+        it = r.get("item_type")
+        ts = safe_time_ms(r.get("created_at_ms"))
+        if it == "userMessage":
+            txt = extract_codex_user_blocks(item.get("content"))
+            if txt:
                 pending_tools = {}
-                turns.append({
-                    "index": len(turns),
-                    "role": "assistant",
-                    "phase": phase,
-                    "timestamp": ts,
-                    "text": txt,
-                    "toolsUsed": tools_used,
-                })
-            elif it == "plan":
-                txt = clean_codex_agent(item.get("text") or "")
-                if txt:
-                    turns.append({"index": len(turns), "role": "assistant", "phase": "plan", "timestamp": ts, "text": txt, "toolsUsed": []})
-            elif it == "commandExecution":
-                pending_tools["shell"] = pending_tools.get("shell", 0) + 1
-            elif it == "fileChange":
-                pending_tools["file_edit"] = pending_tools.get("file_edit", 0) + 1
-            elif it == "webSearch":
-                pending_tools["web_search"] = pending_tools.get("web_search", 0) + 1
-            elif it == "mcpToolCall":
-                nm = item.get("tool") or item.get("name") or "mcp"
-                pending_tools[nm] = pending_tools.get(nm, 0) + 1
-        return turns
+                canonical_turns.append({"index": len(canonical_turns), "role": "user", "timestamp": ts, "text": txt})
+        elif it == "agentMessage":
+            txt = extract_codex_agent_text(item)
+            phase = normalize_codex_phase(item.get("phase"))
+            if not txt:
+                continue
+            tools_used = [{"name": k, "count": v} for k, v in pending_tools.items()]
+            pending_tools = {}
+            canonical_turns.append({
+                "index": len(canonical_turns),
+                "role": "assistant",
+                "phase": phase,
+                "timestamp": ts,
+                "text": txt,
+                "toolsUsed": tools_used,
+            })
+        elif it == "plan":
+            txt = extract_codex_agent_text(item)
+            if txt:
+                canonical_turns.append({"index": len(canonical_turns), "role": "assistant", "phase": "plan", "timestamp": ts, "text": txt, "toolsUsed": []})
+        elif it == "commandExecution":
+            pending_tools["shell"] = pending_tools.get("shell", 0) + 1
+        elif it == "fileChange":
+            pending_tools["file_edit"] = pending_tools.get("file_edit", 0) + 1
+        elif it == "webSearch":
+            pending_tools["web_search"] = pending_tools.get("web_search", 0) + 1
+        elif it == "mcpToolCall":
+            nm = item.get("tool") or item.get("name") or "mcp"
+            pending_tools[nm] = pending_tools.get(nm, 0) + 1
+        elif it == "imageView":
+            pending_tools["view_image"] = pending_tools.get("view_image", 0) + 1
+    return canonical_turns
 
-    # Fallback: rollout_path from state_5.sqlite
-    sdb = os.path.join(CODEX_DIR, "state_5.sqlite")
-    trows = ro_query(sdb, "SELECT rollout_path FROM threads WHERE id = ?", (tid,))
-    rpath = uri_to_path(trows[0]["rollout_path"]) if trows and trows[0].get("rollout_path") else ""
+
+def read_codex_canonical_from_rollout(rpath):
     if not rpath or not os.path.isfile(rpath):
-        return []
-    turns = []
+        return [], False
+    records = []
+    has_event_user_msg = False
     with open(rpath, "r", encoding="utf-8", errors="replace") as f:
         for line in f:
             if not line.strip():
@@ -650,33 +798,190 @@ def read_codex_turns(tid, include_commentary=False):
                 obj = json.loads(line)
             except Exception:
                 continue
-            ts = safe_time_ms(obj.get("timestamp"))
-            tp = obj.get("type")
-            pl = obj.get("payload") or {}
-            if tp == "event_msg" and pl.get("type") == "item_completed" and (pl.get("item") or {}).get("type") == "UserMessage":
-                txt = extract_codex_user_blocks(pl["item"].get("content"))
-                if txt and (not turns or turns[-1]["text"] != txt):
-                    turns.append({"index": len(turns), "role": "user", "timestamp": ts, "text": txt})
-            elif tp == "response_item" and pl.get("type") == "message" and pl.get("role") == "assistant":
-                phase = pl.get("phase") or "final"
-                if not include_commentary and phase == "commentary":
-                    continue
-                parts = [clean_codex_agent(c.get("text") or "") for c in (pl.get("content") or []) if isinstance(c, dict) and c.get("type") == "output_text"]
-                txt = "\n".join([x for x in parts if x]).strip()
-                if txt and (not turns or turns[-1]["text"] != txt):
-                    turns.append({"index": len(turns), "role": "assistant", "phase": phase, "timestamp": ts, "text": txt, "toolsUsed": []})
-            elif tp == "event_msg" and pl.get("type") == "task_complete" and pl.get("last_agent_message"):
-                txt = clean_codex_agent(str(pl.get("last_agent_message")))
-                if txt and (not turns or turns[-1]["text"] != txt):
-                    turns.append({"index": len(turns), "role": "assistant", "phase": "final", "timestamp": ts, "text": txt, "toolsUsed": []})
-    return turns
+            records.append(obj)
+            if obj.get("type") == "event_msg":
+                pl = obj.get("payload") or {}
+                pt = pl.get("type")
+                it = (pl.get("item") or {}).get("type") if isinstance(pl.get("item"), dict) else None
+                if pt == "user_message" or (pt == "item_completed" and it in ("UserMessage", "userMessage")):
+                    has_event_user_msg = True
+
+    turn_groups = []
+    current_group = [None]
+    pending_tools = [{}]
+    saw_rollback = [False]
+
+    def flush_group():
+        g = current_group[0]
+        if g and g["messages"]:
+            turn_groups.append(g)
+        current_group[0] = None
+
+    def ensure_group():
+        if current_group[0] is None:
+            current_group[0] = {"started": False, "completed": False, "messages": []}
+        return current_group[0]
+
+    def merge_tools(existing_list, tool_dict):
+        if not tool_dict:
+            return existing_list
+        merged = {}
+        for t in existing_list or []:
+            nm = t.get("name") or "tool"
+            merged[nm] = merged.get(nm, 0) + int(t.get("count") or 1)
+        for k, v in tool_dict.items():
+            merged[k] = merged.get(k, 0) + v
+        return [{"name": k, "count": v} for k, v in merged.items()]
+
+    def add_user(ts, txt):
+        if not txt:
+            return
+        g = current_group[0]
+        if g and g["messages"]:
+            last = g["messages"][-1]
+            if last["role"] == "user" and last["text"] == txt:
+                return
+        if g and (g["completed"] or any(m["role"] == "assistant" for m in g["messages"]) or (not g["started"] and g["messages"])):
+            flush_group()
+        g = ensure_group()
+        pending_tools[0] = {}
+        g["messages"].append({"role": "user", "timestamp": ts, "text": txt})
+
+    def add_assistant(ts, txt, raw_phase, from_task_complete=False):
+        if not txt:
+            return
+        phase = normalize_codex_phase(raw_phase)
+        if current_group[0] and current_group[0]["completed"]:
+            flush_group()
+        g = ensure_group()
+        if g["messages"]:
+            last = g["messages"][-1]
+            if last["role"] == "assistant" and last["text"] == txt:
+                if from_task_complete and last.get("phase") == "commentary":
+                    last["phase"] = "final"
+                elif not from_task_complete and phase == "commentary" and last.get("phase") == "final":
+                    last["phase"] = "commentary"
+                if pending_tools[0]:
+                    last["toolsUsed"] = merge_tools(last.get("toolsUsed"), pending_tools[0])
+                    pending_tools[0] = {}
+                return
+        tools_used = [{"name": k, "count": v} for k, v in pending_tools[0].items()]
+        pending_tools[0] = {}
+        g["messages"].append({"role": "assistant", "phase": phase, "timestamp": ts, "text": txt, "toolsUsed": tools_used})
+
+    def handle_turn_start():
+        g = current_group[0]
+        if g and (g["completed"] or g["started"] or any(m["role"] == "assistant" for m in g["messages"])):
+            flush_group()
+        g = ensure_group()
+        g["started"] = True
+
+    def handle_turn_end():
+        if current_group[0]:
+            current_group[0]["completed"] = True
+            flush_group()
+        pending_tools[0] = {}
+
+    def handle_rollback(num_turns):
+        saw_rollback[0] = True
+        flush_group()
+        pending_tools[0] = {}
+        try:
+            n = max(0, int(num_turns or 0))
+        except Exception:
+            n = 0
+        if n > 0 and turn_groups:
+            del turn_groups[max(0, len(turn_groups) - n):]
+
+    for obj in records:
+        ts = safe_time_ms(obj.get("timestamp"))
+        tp = obj.get("type")
+        pl = obj.get("payload") or {}
+        if not isinstance(pl, dict):
+            continue
+        if tp == "event_msg":
+            pt = pl.get("type")
+            if pt in ("task_started", "turn_started"):
+                handle_turn_start()
+            elif pt == "user_message":
+                add_user(ts, extract_codex_user_event_text(pl))
+            elif pt == "agent_message":
+                add_assistant(ts, extract_codex_agent_text(pl), pl.get("phase"))
+            elif pt == "item_completed":
+                item = pl.get("item") if isinstance(pl.get("item"), dict) else {}
+                it = item.get("type")
+                if it in ("UserMessage", "userMessage"):
+                    add_user(ts, extract_codex_user_blocks(item.get("content")))
+                elif it in ("AgentMessage", "agentMessage"):
+                    add_assistant(ts, extract_codex_agent_text(item), item.get("phase"))
+                elif it in ("Plan", "plan"):
+                    add_assistant(ts, extract_codex_agent_text(item), "plan")
+            elif pt in ("task_complete", "turn_complete"):
+                if pl.get("last_agent_message"):
+                    add_assistant(ts, clean_codex_agent(str(pl.get("last_agent_message"))), "final", from_task_complete=True)
+                handle_turn_end()
+            elif pt == "turn_aborted":
+                handle_turn_end()
+            elif pt == "thread_rolled_back":
+                handle_rollback(pl.get("num_turns") if pl.get("num_turns") is not None else pl.get("numTurns"))
+        elif tp == "response_item":
+            pt = pl.get("type")
+            if pt == "message":
+                role = pl.get("role")
+                if role == "user" and not has_event_user_msg:
+                    add_user(ts, extract_codex_user_blocks(pl.get("content")))
+                elif role == "assistant":
+                    add_assistant(ts, extract_codex_agent_text(pl), pl.get("phase"))
+            elif pt in ("function_call", "custom_tool_call"):
+                nm = pl.get("name") or "tool"
+                pending_tools[0][nm] = pending_tools[0].get(nm, 0) + 1
+            elif pt == "web_search_call":
+                pending_tools[0]["web_search"] = pending_tools[0].get("web_search", 0) + 1
+
+    flush_group()
+    canonical_turns = []
+    for g in turn_groups:
+        for msg in g["messages"]:
+            m = dict(msg)
+            m["index"] = len(canonical_turns)
+            canonical_turns.append(m)
+    return canonical_turns, saw_rollback[0]
+
+
+def read_codex_turns(tid, include_commentary=False):
+    hdb = os.path.join(CODEX_DIR, "thread_history_1.sqlite")
+    sdb = os.path.join(CODEX_DIR, "state_5.sqlite")
+    trows = ro_query(sdb, "SELECT rollout_path FROM threads WHERE id = ?", (tid,))
+    rpath = uri_to_path(trows[0]["rollout_path"]) if trows and trows[0].get("rollout_path") else ""
+    has_rollout = bool(rpath and os.path.isfile(rpath))
+
+    if not has_rollout or is_history_db_complete_for_rollout(hdb, tid, rpath):
+        db_turns = read_codex_canonical_from_history_db(hdb, tid)
+        if db_turns:
+            return filter_canonical_turns(db_turns, include_commentary)
+
+    if has_rollout:
+        canonical_turns, saw_rollback = read_codex_canonical_from_rollout(rpath)
+        if canonical_turns or saw_rollback:
+            return filter_canonical_turns(canonical_turns, include_commentary)
+
+    fallback_db = read_codex_canonical_from_history_db(hdb, tid)
+    if fallback_db:
+        return filter_canonical_turns(fallback_db, include_commentary)
+    return []
 
 
 def cmd_read(args):
     src = args.get("source") or ""
     tid = args.get("id")
     inc = bool(args.get("includeCommentary"))
-    idx = build_index({"includeArchived": True, "includeSubagents": True, "limit": 500, "projectLabelHints": args.get("projectLabelHints") or {}})
+    idx = build_index({
+        "source": src if src in ("agy", "codex") else "all",
+        "includeArchived": True,
+        "includeSubagents": True,
+        "limit": 500,
+        "projectLabelHints": args.get("projectLabelHints") or {},
+    })
     meta = None
     for t in idx["threads"]:
         if (not src or t["source"] == src) and t["id"] == tid:

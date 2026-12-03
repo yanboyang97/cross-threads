@@ -75,3 +75,43 @@ test('markdown renderer renders inline and display LaTeX math with KaTeX while p
   assert.ok(!/<a\b/i.test(html), 'KaTeX trust:false must not emit <a> for \\href');
   assert.ok(!html.includes('href="javascript:'), 'KaTeX must block javascript: href attribute');
 });
+
+test('markdown renderer handles unclosed math blocks and degenerate block prefixes as plain text without hanging', () => {
+  const cases = [
+    '$$',
+    '$$ x + 1',
+    '$$\nx + 1\nnext line',
+    '$$a + b$',
+    '$$ $$',
+    '$$x$$ trailing text',
+    '\\[',
+    '\\[ y + 2',
+    '\\[\ny + 2\nnext line',
+    '\\[ \\]',
+    '\\[y\\] trailing text',
+    '> $$ unclosed inside quote\n> still plain text',
+    '#   \nnext paragraph',
+    '--- not a rule',
+    '$$ unclosed\n### Actual Heading\nAfter heading',
+  ];
+
+  for (const input of cases) {
+    const html = renderMarkdown(input);
+    assert.equal(typeof html, 'string');
+    assert.ok(!html.includes('<p class="md-p"></p>'), `Should not emit empty paragraphs for: ${JSON.stringify(input)}`);
+  }
+
+  const unclosedDollar = renderMarkdown('$$ x + 1\nstill text');
+  assert.match(unclosedDollar, /\$\$ x \+ 1/);
+  assert.match(unclosedDollar, /still text/);
+  assert.ok(!unclosedDollar.includes('md-math-block'));
+
+  const unclosedBracket = renderMarkdown('\\[ y + 2\nstill text');
+  assert.match(unclosedBracket, /\\\[ y \+ 2/);
+  assert.match(unclosedBracket, /still text/);
+  assert.ok(!unclosedBracket.includes('md-math-block'));
+
+  const unclosedThenHeading = renderMarkdown('$$ unclosed\n### Real Heading');
+  assert.match(unclosedThenHeading, /<p class="md-p">\$\$ unclosed<\/p>/);
+  assert.match(unclosedThenHeading, /<h3 class="md-h md-h3">Real Heading<\/h3>/);
+});
