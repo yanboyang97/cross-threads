@@ -15,6 +15,7 @@ import {
   extractThreadLinks,
   formatThreadLinksSection,
 } from '../src/links.mjs';
+import { pathKey } from '../src/paths.mjs';
 import { renderMarkdown } from '../src/ui/markdown.js';
 
 test('classifyLinkTarget handles AGY file:///, Codex angle-bracketed paths, POSIX :line, conversation://, and web URLs', () => {
@@ -226,16 +227,21 @@ test('readLocalLinkedFile reads text with line anchors, directories, PNG images,
       /不在允许范围内/
     );
 
-    // Deterministic realpath symlink-escape tests (always runs even in restricted Windows sandboxes)
+    // Deterministic realpath symlink-escape tests (always runs across macOS /var -> /private/var and Windows sandboxes)
     const decoyFile = path.join(allowedDir, 'decoy.md');
     fs.writeFileSync(decoyFile, 'placeholder\n', 'utf8');
+    const realDecoyFile = fs.realpathSync(decoyFile);
+    const realOutsidePrivate = fs.realpathSync(path.join(outsideDir, 'private.txt'));
+    const realOutsideEnv = fs.realpathSync(path.join(outsideDir, '.env'));
+    const isDecoyPath = (p) => pathKey(p) === pathKey(decoyFile) || pathKey(p) === pathKey(realDecoyFile);
+
     assert.throws(
       () =>
         readLocalLinkedFile({
           target: decoyFile,
           enforceAllowedRoots: true,
           allowedRoots: [allowedDir],
-          _realpathSync: (p) => (p === decoyFile ? path.join(outsideDir, 'private.txt') : fs.realpathSync(p)),
+          _realpathSync: (p) => (isDecoyPath(p) ? realOutsidePrivate : fs.realpathSync(p)),
         }),
       /不在允许范围内/
     );
@@ -244,7 +250,7 @@ test('readLocalLinkedFile reads text with line anchors, directories, PNG images,
         readLocalLinkedFile({
           target: decoyFile,
           enforceAllowedRoots: false,
-          _realpathSync: (p) => (p === decoyFile ? path.join(outsideDir, '.env') : fs.realpathSync(p)),
+          _realpathSync: (p) => (isDecoyPath(p) ? realOutsideEnv : fs.realpathSync(p)),
         }),
       /安全策略/
     );
@@ -252,7 +258,7 @@ test('readLocalLinkedFile reads text with line anchors, directories, PNG images,
       target: allowedDir,
       enforceAllowedRoots: true,
       allowedRoots: [allowedDir],
-      _realpathSync: (p) => (p === decoyFile ? path.join(outsideDir, 'private.txt') : fs.realpathSync(p)),
+      _realpathSync: (p) => (isDecoyPath(p) ? realOutsidePrivate : fs.realpathSync(p)),
     });
     assert.ok(listedWithSimulatedEscape.entries.some((e) => e.name === 'ok.txt'));
     assert.ok(!listedWithSimulatedEscape.entries.some((e) => e.name === 'decoy.md'));

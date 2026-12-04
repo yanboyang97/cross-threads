@@ -240,11 +240,22 @@ export function isSafeAllowedReadRoot(dirPath, { homeDir = '', allowGeminiBrain 
     return false;
   }
 
-  // Reject home directory itself or any ancestor of home directory (e.g. /home, C:\Users)
+  // Reject home directory itself or any ancestor of home directory (e.g. /home, C:\Users, or symlinked home on macOS)
   const homeNorm = normalizeLinkFsPath(homeDir || os.homedir());
   if (homeNorm) {
-    if (pathKey(norm) === pathKey(homeNorm) || isPathInside(homeNorm, norm)) {
-      return false;
+    const homeCandidates = [homeNorm];
+    try {
+      const realHome = normalizeLinkFsPath(fs.realpathSync(homeNorm));
+      if (realHome && pathKey(realHome) !== pathKey(homeNorm)) {
+        homeCandidates.push(realHome);
+      }
+    } catch {
+      // ignore if synthetic homeDir does not exist yet
+    }
+    for (const h of homeCandidates) {
+      if (pathKey(norm) === pathKey(h) || isPathInside(h, norm)) {
+        return false;
+      }
     }
   }
 
