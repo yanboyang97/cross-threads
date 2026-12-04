@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Cross Threads — AGY & Codex</title>
-  <style>/* __KATEX_CSS__ */</style>
+  <style id="katex-offline-css">/* __KATEX_CSS__ */</style>
   <style>
     :root {
       --bg-1: var(--color-background-primary, #ffffff);
@@ -737,6 +737,86 @@
     }
     .toggle-pill:hover { color: var(--fg-2); }
 
+    /* Export dropdown menu & result bar */
+    .export-menu-wrap {
+      position: relative;
+      display: inline-flex;
+    }
+    .export-menu {
+      display: none;
+      position: absolute;
+      top: calc(100% + 5px);
+      left: 0;
+      min-width: 224px;
+      padding: 5px;
+      border-radius: 10px;
+      background: var(--bg-1);
+      border: 1px solid var(--bd-1);
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.16);
+      z-index: 40;
+      flex-direction: column;
+      gap: 2px;
+    }
+    .export-menu.open { display: flex; }
+    .export-menu-head {
+      padding: 4px 8px 6px;
+      font-size: 10.5px;
+      color: var(--fg-3);
+      border-bottom: 1px solid var(--bd-2);
+      margin-bottom: 3px;
+    }
+    .export-menu-item {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      gap: 1px;
+      width: 100%;
+      padding: 6px 8px;
+      border: none;
+      border-radius: 7px;
+      background: transparent;
+      color: var(--fg-1);
+      font-family: inherit;
+      text-align: left;
+      cursor: pointer;
+      transition: background 0.1s;
+    }
+    .export-menu-item:hover:not(:disabled) { background: var(--bg-2); }
+    .export-menu-item:disabled { opacity: 0.45; cursor: not-allowed; }
+    .export-item-title { font-size: 12px; font-weight: 550; color: var(--fg-1); }
+    .export-item-sub { font-size: 10.5px; color: var(--fg-3); }
+
+    .export-result-bar {
+      display: none;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px 8px;
+      padding: 7px 14px;
+      background: var(--accent-soft);
+      border-bottom: 1px solid var(--bd-1);
+      font-size: 11.5px;
+      color: var(--fg-1);
+      flex-shrink: 0;
+    }
+    .export-result-bar.open { display: flex; }
+    .export-result-info {
+      flex: 1;
+      min-width: 160px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .export-result-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      flex-shrink: 0;
+    }
+    .export-result-actions .btn {
+      padding: 2px 8px;
+      font-size: 11px;
+    }
+
     /* ========== AIRY CHAT CANVAS ========== */
     .chat-scroll {
       flex: 1;
@@ -1428,12 +1508,31 @@
               <button type="button" class="btn" id="linksToggleBtn" style="display:none">🔗 链接</button>
               <button type="button" class="btn" id="copyTextBtn">复制内容</button>
               <button type="button" class="btn" id="copyPtrBtn" title="复制单行 MCP 读取指令，适合粘贴到 Codex">复制引用指令</button>
+              <div class="export-menu-wrap" id="exportMenuWrap">
+                <button type="button" class="btn" id="exportBtn" title="导出对话为 Markdown、独立 HTML 或 PDF">导出 ▾</button>
+                <div class="export-menu" id="exportMenu" role="menu">
+                  <div class="export-menu-head" id="exportMenuScope">将导出全部消息</div>
+                  <button type="button" class="export-menu-item" data-export-format="markdown" role="menuitem">
+                    <span class="export-item-title">Markdown (.md)</span>
+                    <span class="export-item-sub">纯文本源码，适合 Obsidian / GitHub</span>
+                  </button>
+                  <button type="button" class="export-menu-item" data-export-format="html" role="menuitem">
+                    <span class="export-item-title">独立 HTML (.html)</span>
+                    <span class="export-item-sub">含离线 KaTeX 数学公式与完整排版</span>
+                  </button>
+                  <button type="button" class="export-menu-item" data-export-format="pdf" role="menuitem">
+                    <span class="export-item-title">PDF 文档 (.pdf)</span>
+                    <span class="export-item-sub">A4 打印排版，含公式与代码自动换行</span>
+                  </button>
+                </div>
+              </div>
               <label class="toggle-pill" title="展开模型中间过程说明与工具调用记录">
                 <input type="checkbox" id="commentaryToggle" /> 显示过程
               </label>
             </div>
           </header>
 
+          <div class="export-result-bar" id="exportResultBar"></div>
           <div class="thread-links-panel" id="threadLinksPanel"></div>
 
           <div class="chat-scroll" id="chatScroll">

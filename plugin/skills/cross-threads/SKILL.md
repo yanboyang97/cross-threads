@@ -22,6 +22,7 @@ any connected SSH remote hosts in a purely read-only way.
 - `search_threads`: Searches titles, previews, and message contents across local and SSH remote conversations.
 - `read_thread`: Reads clean user/assistant turns and extracted actionable links from a local or remote thread (`host?`, `source?`, `id`, `"conversation://<id>"`, or full `"ssh:<hostId>:<source>:<id>"`).
 - `read_linked_file`: Strictly read-only follower for files, artifacts, PDFs, images, or directories linked inside a local or SSH remote conversation (`target`, `host?`, `threadId?`, `startLine?`, `endLine?`, `page?`, `renderImage?`). Supports `file:///...`, Codex `<path with spaces>`, `:line` / `#Lstart-Lend` anchors, and relative paths.
+- `export_thread`: Exports any local or SSH remote conversation (or selected `turnIndices`) to Markdown (`.md`), self-contained offline HTML (`.html` with embedded KaTeX math), or A4 PDF (`.pdf`).
 - `manage_remote_hosts` *(on local workstation)*: Discovers, adds, removes, syncs, or 1-click deploys/uninstalls the Cross Threads plugin on any SSH remote host.
 
 ## Guidelines

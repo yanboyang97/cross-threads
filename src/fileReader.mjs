@@ -802,7 +802,7 @@ export function formatLinkedFileForAgent(data) {
  * or open a safe non-executable local document (PDF/image/text) on explicit UI user action.
  * Strictly app-only (never exposed to models).
  */
-export function openLocalTarget({ mode, target }) {
+export function openLocalTarget({ mode, target }, options = {}) {
   const m = String(mode || '').trim();
   const raw = String(target || '').trim();
   if (!raw) throw new Error('目标不能为空');
@@ -855,10 +855,11 @@ export function openLocalTarget({ mode, target }) {
 
   if (m === 'open') {
     if (st.isDirectory()) {
-      return openLocalTarget({ mode: 'reveal', target: safePath });
+      return openLocalTarget({ mode: 'reveal', target: safePath }, options);
     }
     const ext = getPathExtension(safePath);
-    if (!SAFE_LOCAL_OPEN_EXTS.has(ext)) {
+    const isAllowedExportHtml = Boolean(options.allowHtml) && (ext === '.html' || ext === '.htm');
+    if (!SAFE_LOCAL_OPEN_EXTS.has(ext) && !isAllowedExportHtml) {
       throw new Error(`出于安全策略，不支持直接调用系统程序打开 ${ext || '无扩展名'} 类型文件，请使用内置预览或「显示位置」。`);
     }
     if (process.platform === 'win32') {

@@ -537,7 +537,7 @@ export async function deployRemoteHost(host, { pluginRootDir, dataDir = '', inde
     files[rel] = fs.readFileSync(abs).toString('base64');
   }
 
-  let version = '0.4.2';
+  let version = '0.5.0';
   try {
     version = JSON.parse(fs.readFileSync(path.join(pluginRootDir, 'plugin.json'), 'utf8')).version || version;
   } catch {}

@@ -21,9 +21,10 @@ When switching between **Antigravity 2.0** and **Codex Desktop** on the same cod
   - Every link in AGY and Codex transcripts is clickable inside the sidebar: `file:///` URIs, Codex angle-bracketed paths (`<E:/dir with spaces/file.pdf>`), bare POSIX/Windows paths with `:line` / `#Lstart-Lend` anchors, `conversation://` & `::created-thread` conversation jumps (with back history), and `http(s)` web links.
   - Built-in read-only **File Preview Modal** displays local and SSH remote text/code (with line-number highlighting), Markdown (with nested clickable links), images, directories, and PDFs (text extraction + page rendering), plus 1-click **Open in AGY Side Pane** (`toggle-aux-pane`), **Reveal / Open Locally**, and **Attach File to Context**.
   - Agents can seamlessly follow links across workspaces and SSH hosts via `read_linked_file`, `read_thread`, and the automatic actionable link index appended to every citation.
-- **1-Click Cross-Referencing**:
+- **1-Click Cross-Referencing & Export (Markdown / HTML / PDF)**:
   - Mount full threads, digests, or cherry-picked turns directly into the current model context (`updateModelContext`) in Antigravity.
   - Copy formatted citations or 1-line `read_thread(...)` MCP prompts to seamlessly hand off context into Codex Desktop (or let either model query the other's history automatically via MCP tools).
+  - Export any local or SSH remote conversation (full thread or cherry-picked turns, with or without intermediate commentary) to **Markdown (`.md`)**, **self-contained offline HTML (`.html` with embedded WOFF2 KaTeX math and strict CSP)**, or **A4 PDF (`.pdf`)** via the sidebar **导出 ▾** menu or the `export_thread` MCP tool.
 - **Extensible SSH Remote Hosts (Scheme A + Scheme B)**:
   - **Scheme A (Local Unified Aggregation)**: Automatically discovers SSH hosts from `~/.ssh/config`, Antigravity, and Codex; deduplicates aliases pointing to the same physical machine (`user@host:port`); syncs remote indexes via a zero-dependency Python 3.6+ stdlib read-only agent piped over SSH; caches metadata locally for instant startup.
   - **Scheme B (1-Click Remote Native Deployment)**: Deploy the self-contained plugin to any Linux SSH host's `~/.gemini/config/plugins/cross-threads/` and `~/.codex/config.toml` directly from the **🌐 SSH Host Manager** drawer (or via `manage_remote_hosts`). Remote instances run with `--local-only` to prevent SSH recursion and support both Node 22.5+ (`node:sqlite`) and Node 18/20 (transparent Python `sqlite3` fallback).
@@ -107,6 +108,7 @@ Click the **🌐** button in the top-right corner of the Cross Threads sidebar t
 | `search_threads` | Model | Searches titles, summaries, and full transcripts across local and SSH remote hosts. |
 | `read_thread` | Model | Reads clean user/assistant turns, extracted link indexes, and formatted citations (supports `conversation://` & `ssh:...`). |
 | `read_linked_file` | Model | Strictly read-only follower for local & SSH remote files, directories, images, and PDFs referenced in conversations. |
+| `export_thread` | Model | Exports any local or SSH remote conversation (or selected turns) to Markdown (`.md`), offline HTML (`.html`), or A4 PDF (`.pdf`). |
 | `manage_remote_hosts` | Model *(local only)* | Lists, adds, removes, syncs, deploys, or uninstalls SSH remote hosts. |
 
 ---

@@ -16,13 +16,13 @@ const GENERAL_KEY = '__general__';
 const INITIAL_SHOW_PER_PROJECT = 10;
 const ToggleAuxPaneResultSchema = z.object({ isError: z.boolean().optional() }).passthrough();
 
-const mcpApp = new App({ name: 'Cross Threads', version: '0.4.2' }, {}, { autoResize: false });
+const mcpApp = new App({ name: 'Cross Threads', version: '0.5.0' }, {}, { autoResize: false });
 const detailReqGuard = createLatestRequestGuard();
 const listReqGuard = createLatestRequestGuard();
 const fileReqGuard = createLatestRequestGuard();
 
 const state = {
-  version: '0.4.2',
+  version: '0.5.0',
   localOnly: false,
   localHostname: '',
   local: { projects: [], threads: [], stats: null },
@@ -66,6 +66,9 @@ const state = {
   },
   loadingList: false,
   loadingDetail: false,
+  exportMenuOpen: false,
+  exportingFormat: '',
+  lastExport: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -94,6 +97,11 @@ const elLinksToggleBtn = $('linksToggleBtn');
 const elThreadLinksPanel = $('threadLinksPanel');
 const elCopyTextBtn = $('copyTextBtn');
 const elCopyPtrBtn = $('copyPtrBtn');
+const elExportMenuWrap = $('exportMenuWrap');
+const elExportBtn = $('exportBtn');
+const elExportMenu = $('exportMenu');
+const elExportMenuScope = $('exportMenuScope');
+const elExportResultBar = $('exportResultBar');
 const elCommentaryToggle = $('commentaryToggle');
 const elChatScroll = $('chatScroll');
 const elChatInner = $('chatInner');
@@ -937,13 +945,29 @@ function updateDetailButtons() {
   elSelectModeBtn.disabled = !hasDetail;
   elCopyTextBtn.disabled = !hasDetail;
   elCopyPtrBtn.disabled = !hasDetail;
+  elExportBtn.disabled = !hasDetail || Boolean(state.exportingFormat);
 
   elSelectModeBtn.classList.toggle('btn-active', state.selectMode);
   elSelectModeBtn.textContent = state.selectMode
     ? (count > 0 ? `已选 ${count} 条 · 完成` : '退出勾选')
     : '勾选轮次';
 
+  elExportBtn.classList.toggle('btn-active', state.exportMenuOpen && hasDetail);
+  if (state.exportingFormat) {
+    const labelMap = { markdown: 'Markdown', html: 'HTML', pdf: 'PDF' };
+    elExportBtn.textContent = `导出 ${labelMap[state.exportingFormat] || ''} 中…`;
+  } else {
+    elExportBtn.textContent = count > 0 ? `导出已选 (${count}) ▾` : '导出 ▾';
+  }
+
   if (hasDetail) {
+    const totalCount = (state.detail.turns || []).length;
+    const commSuffix = state.includeCommentary ? ' · 含过程说明' : '';
+    elExportMenuScope.textContent =
+      count > 0
+        ? `将导出已勾选的 ${count} 条消息${commSuffix}`
+        : `将导出全部 ${totalCount} 条消息${commSuffix}`;
+
     const already = state.attached.some((a) => a.uid === state.detail.thread.uid);
     if (count > 0) {
       elAttachBtn.textContent = already ? `更新引用 (已选 ${count} 条)` : `+ 引用已选 ${count} 条`;
@@ -952,6 +976,126 @@ function updateDetailButtons() {
       elAttachBtn.textContent = already ? '已挂载 (点击更新)' : '+ 引用到当前对话';
       elCopyTextBtn.textContent = '复制内容';
     }
+  }
+}
+
+function setExportMenuOpen(open) {
+  state.exportMenuOpen = Boolean(open && state.detail && !state.exportingFormat);
+  elExportMenu.classList.toggle('open', state.exportMenuOpen);
+  updateDetailButtons();
+}
+
+function renderExportResultBar() {
+  const exp = state.lastExport;
+  const activeUid = state.detail?.thread?.uid || '';
+  if (!exp || !activeUid || exp.threadUid !== activeUid) {
+    elExportResultBar.classList.remove('open');
+    elExportResultBar.innerHTML = '';
+    return;
+  }
+
+  elExportResultBar.classList.add('open');
+  elExportResultBar.innerHTML = '';
+
+  const info = document.createElement('div');
+  info.className = 'export-result-info';
+  info.title = exp.path;
+  const fmtLabel = exp.format === 'markdown' ? 'Markdown' : exp.format.toUpperCase();
+  info.textContent = `✓ 已导出 ${fmtLabel}：${exp.filename} (${formatFileSize(exp.size)})`;
+  elExportResultBar.appendChild(info);
+
+  const actions = document.createElement('div');
+  actions.className = 'export-result-actions';
+
+  if (!state.localOnly) {
+    const openBtn = document.createElement('button');
+    openBtn.type = 'button';
+    openBtn.className = 'btn btn-primary';
+    openBtn.textContent = '打开';
+    openBtn.addEventListener('click', async () => {
+      try {
+        await callTool('app_open_local_target', { mode: 'open', target: exp.path });
+      } catch (err) {
+        showToast(String(err?.message || err));
+      }
+    });
+    actions.appendChild(openBtn);
+
+    const revealBtn = document.createElement('button');
+    revealBtn.type = 'button';
+    revealBtn.className = 'btn';
+    revealBtn.textContent = '显示位置';
+    revealBtn.addEventListener('click', async () => {
+      try {
+        await callTool('app_open_local_target', { mode: 'reveal', target: exp.path });
+      } catch (err) {
+        showToast(String(err?.message || err));
+      }
+    });
+    actions.appendChild(revealBtn);
+  }
+
+  const copyBtn = document.createElement('button');
+  copyBtn.type = 'button';
+  copyBtn.className = 'btn';
+  copyBtn.textContent = '复制路径';
+  copyBtn.addEventListener('click', async () => {
+    const ok = await copyToClipboard(exp.path);
+    showToast(ok ? '已复制导出路径' : '复制失败');
+  });
+  actions.appendChild(copyBtn);
+
+  const dismissBtn = document.createElement('button');
+  dismissBtn.type = 'button';
+  dismissBtn.className = 'btn btn-ghost';
+  dismissBtn.textContent = '×';
+  dismissBtn.title = '关闭提示';
+  dismissBtn.addEventListener('click', () => {
+    state.lastExport = null;
+    renderExportResultBar();
+  });
+  actions.appendChild(dismissBtn);
+
+  elExportResultBar.appendChild(actions);
+}
+
+async function exportCurrentThread(format) {
+  if (!state.detail?.thread || state.exportingFormat) return;
+  const t = state.detail.thread;
+  const turnIndices =
+    state.checkedTurns.size > 0
+      ? Array.from(state.checkedTurns).sort((a, b) => a - b)
+      : undefined;
+
+  state.exportMenuOpen = false;
+  elExportMenu.classList.remove('open');
+  state.exportingFormat = format;
+  updateDetailButtons();
+  if (format === 'pdf') {
+    showToast('正在排版并生成 PDF…');
+  }
+
+  try {
+    const res = await callTool('app_export_thread', {
+      hostId: t.hostId || 'local',
+      source: t.source,
+      id: t.id,
+      format,
+      turnIndices,
+      includeCommentary: state.includeCommentary,
+    });
+    state.exportingFormat = '';
+    const exported = res.structuredContent;
+    if (exported?.ok) {
+      state.lastExport = { ...exported, threadUid: t.uid };
+      renderExportResultBar();
+      showToast(`已导出 ${exported.filename}`);
+    }
+    updateDetailButtons();
+  } catch (err) {
+    state.exportingFormat = '';
+    updateDetailButtons();
+    showToast('导出失败: ' + (err?.message || err));
   }
 }
 
@@ -977,8 +1121,12 @@ function closeDetail() {
   state.detail = null;
   state.threadHistory = [];
   state.linksDrawerOpen = false;
+  state.exportMenuOpen = false;
+  state.lastExport = null;
   state.selectMode = false;
   state.checkedTurns.clear();
+  elExportMenu.classList.remove('open');
+  renderExportResultBar();
   renderDetail();
   renderTree();
 }
@@ -1062,6 +1210,9 @@ function renderDetail() {
     elDetailMeta.textContent = '';
     elLinksToggleBtn.style.display = 'none';
     elThreadLinksPanel.classList.remove('open');
+    elExportMenu.classList.remove('open');
+    state.exportMenuOpen = false;
+    renderExportResultBar();
     elChatInner.innerHTML = '<div class="empty-state"><div class="empty-sub">正在加载对话记录…</div></div>';
     updateDetailButtons();
     return;
@@ -1081,6 +1232,7 @@ function renderDetail() {
   ].filter(Boolean).join(' · ');
 
   elCommentaryToggle.checked = state.includeCommentary;
+  renderExportResultBar();
   renderThreadLinksPanel();
   elChatInner.innerHTML = '';
 
@@ -1772,10 +1924,18 @@ elFileBody.addEventListener('click', (ev) =>
   handleRichLinkClick(ev, { baseDir: state.fileModal.data?.dirPath || '' })
 );
 
+document.addEventListener('click', (ev) => {
+  if (state.exportMenuOpen && elExportMenuWrap && !elExportMenuWrap.contains(ev.target)) {
+    setExportMenuOpen(false);
+  }
+});
+
 // Keyboard shortcuts
 document.addEventListener('keydown', (ev) => {
   if (ev.key === 'Escape') {
-    if (state.fileModal.open) {
+    if (state.exportMenuOpen) {
+      setExportMenuOpen(false);
+    } else if (state.fileModal.open) {
       closeFileModal();
     } else if (state.hostsModalOpen) {
       state.hostsModalOpen = false;
@@ -1940,6 +2100,19 @@ elCopyPtrBtn.addEventListener('click', async () => {
   });
   const ok = await copyToClipboard(ptr);
   showToast(ok ? '已复制单行 MCP 引用指令' : '复制失败');
+});
+
+elExportBtn.addEventListener('click', (ev) => {
+  ev.stopPropagation();
+  if (!state.detail || state.exportingFormat) return;
+  setExportMenuOpen(!state.exportMenuOpen);
+});
+
+elExportMenu.addEventListener('click', (ev) => {
+  const item = ev.target.closest('[data-export-format]');
+  if (!item) return;
+  ev.stopPropagation();
+  exportCurrentThread(item.dataset.exportFormat);
 });
 
 elClearTrayBtn.addEventListener('click', async () => {

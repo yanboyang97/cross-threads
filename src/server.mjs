@@ -7,8 +7,9 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { registerAppResource, registerAppTool, RESOURCE_MIME_TYPE } from '@modelcontextprotocol/ext-apps/server';
 import { z } from 'zod';
 
+import { exportThreadDocument } from './exporter.mjs';
 import { formatLinkedFileForAgent, openLocalTarget, readLocalLinkedFile } from './fileReader.mjs';
-import { uriToLocalPath } from './paths.mjs';
+import { pathKey, uriToLocalPath } from './paths.mjs';
 import { ensureSqliteReady } from './sqliteCompat.mjs';
 import {
   loadHostCache,
@@ -37,7 +38,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const APP_URI = 'ui://cross-threads/app.html';
-const VERSION = '0.4.2';
+const VERSION = '0.5.0';
 
 function parseCliArgs(argv) {
   const args = { dataDir: '', localOnly: false, smokeTest: false };
@@ -303,6 +304,7 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
 
   const localHostname = os.hostname();
   const pluginRootDir = resolvePluginRootDir();
+  const sessionExportedHtmlPaths = new Set();
 
   async function detectWorkspaceProjectKey(projects) {
     try {
@@ -450,6 +452,75 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
     }
 
     return readLocalLinkedFile(commonParams);
+  }
+
+  async function resolveAndExportThread(args = {}) {
+    const parsed = parseThreadIdentifier(args);
+    const hasExplicitTurns = Array.isArray(args.turnIndices) && args.turnIndices.length > 0;
+    const effectiveIncludeCommentary =
+      args.includeCommentary !== undefined ? args.includeCommentary : hasExplicitTurns;
+
+    let data;
+    let exportThreadMeta;
+    if (!localOnly && parsed.host && parsed.host !== 'local') {
+      const hostObj = resolveHost(dataDir, parsed.host, indexOptions);
+      if (!hostObj) {
+        throw new Error(`未找到远端主机: ${parsed.host}`);
+      }
+      data = await readRemoteThread(hostObj, {
+        source: parsed.source || undefined,
+        id: parsed.id,
+        turnIndices: args.turnIndices,
+        includeCommentary: effectiveIncludeCommentary,
+        mode: 'full',
+        maxChars: 120000,
+      });
+      exportThreadMeta = {
+        ...data.thread,
+        hostId: hostObj.id,
+        hostLabel: hostObj.label,
+        uid: data.thread?.uid?.startsWith('ssh:')
+          ? data.thread.uid
+          : `ssh:${hostObj.id}:${data.thread?.source || parsed.source}:${data.thread?.id || parsed.id}`,
+      };
+    } else {
+      data = readUnifiedThread(
+        {
+          source: parsed.source || undefined,
+          id: parsed.id,
+          turnIndices: args.turnIndices,
+          includeCommentary: effectiveIncludeCommentary,
+          mode: 'full',
+          maxChars: 120000,
+        },
+        indexOptions
+      );
+      exportThreadMeta = data.thread;
+    }
+
+    const result = await exportThreadDocument({
+      thread: exportThreadMeta,
+      turns: data.turns || [],
+      memorySummary: data.memorySummary || data.thread?.memorySummary || '',
+      links: data.links,
+      format: args.format || 'markdown',
+      outputPath: args.outputPath || '',
+      exportDir: indexOptions.exportDir || '',
+      homeDir: indexOptions.homeDir || '',
+      overwrite: Boolean(args.overwrite),
+      includeCommentary: Boolean(effectiveIncludeCommentary),
+      totalTurns: data.totalTurns,
+      appHtml: loadAppHtml(),
+      searchRoots: [pluginRootDir, path.resolve(__dirname, '..'), __dirname],
+      pdfRenderer: indexOptions.pdfRenderer,
+      browserBin: indexOptions.browserBin,
+    });
+
+    if (result.format === 'html' && result.path) {
+      sessionExportedHtmlPaths.add(pathKey(result.path));
+    }
+
+    return result;
   }
 
   // Register dynamic thread:// resource template
@@ -824,6 +895,40 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
     }
   );
 
+  // 5c. export_thread (export any local or SSH remote conversation to Markdown, standalone offline HTML, or PDF)
+  server.registerTool(
+    'export_thread',
+    {
+      title: 'Export Conversation to Markdown, HTML, or PDF',
+      description:
+        'Export an Antigravity or Codex conversation (local or SSH remote) to a clean Markdown (.md), self-contained offline HTML (.html with embedded KaTeX math), or A4 PDF (.pdf) file. Never modifies source conversation databases.',
+      inputSchema: {
+        format: z.enum(['markdown', 'html', 'pdf']).describe('Target export format: "markdown", "html", or "pdf".'),
+        host: z.string().optional().describe('Optional SSH host alias/id/label (omit or "local" for local machine).'),
+        source: z.enum(['agy', 'codex']).optional().describe('Source app ("agy" or "codex"). Auto-detected if omitted.'),
+        id: z.string().min(1).describe('Conversation/thread ID, "conversation://<id>", "agy:<id>", "codex:<id>", or "ssh:<hostId>:<source>:<id>".'),
+        turnIndices: z.array(z.number().int().min(0)).optional().describe('Optional canonical turn indices to export a specific subset.'),
+        includeCommentary: z.boolean().optional().describe('Include intermediate commentary turns and tool usage details (default false).'),
+        outputPath: z.string().optional().describe('Optional target file path or directory. Defaults to ~/Downloads/cross-threads-exports/.'),
+        overwrite: z.boolean().optional().describe('Overwrite existing file at outputPath instead of auto-suffixing (default false).'),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    },
+    async (args) => {
+      const res = await resolveAndExportThread(args);
+      const kb = (res.size / 1024).toFixed(1);
+      const summary = [
+        `已导出对话「${res.threadTitle || res.threadUid}」为 ${res.format.toUpperCase()}：`,
+        `- 文件路径: ${res.path}`,
+        `- 大小: ${kb} KB | 消息数: ${res.turnCount}/${res.totalTurns}${res.format === 'pdf' ? ` | 引擎: ${res.engine}` : ''}`,
+      ].join('\n');
+      return {
+        content: [{ type: 'text', text: summary }],
+        structuredContent: res,
+      };
+    }
+  );
+
   // 6. manage_remote_hosts (model tool for extensible SSH host management + 1-click Scheme B deploy)
   if (!localOnly) {
     server.registerTool(
@@ -1043,6 +1148,32 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
   );
 
   server.registerTool(
+    'app_export_thread',
+    {
+      title: 'App Export Thread',
+      description: 'Internal UI tool to export the currently viewed local or SSH remote conversation to Markdown, offline HTML, or PDF.',
+      inputSchema: {
+        hostId: z.string().optional(),
+        source: z.enum(['agy', 'codex']).optional(),
+        id: z.string().min(1),
+        format: z.enum(['markdown', 'html', 'pdf']),
+        turnIndices: z.array(z.number().int().min(0)).optional(),
+        includeCommentary: z.boolean().optional(),
+        outputPath: z.string().optional(),
+        overwrite: z.boolean().optional(),
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    async (args) => {
+      const res = await resolveAndExportThread(args);
+      return {
+        content: [{ type: 'text', text: `Exported ${res.format}: ${res.path}` }],
+        structuredContent: res,
+      };
+    }
+  );
+
+  server.registerTool(
     'app_open_local_target',
     {
       title: 'App Open Local Target',
@@ -1054,7 +1185,8 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
       _meta: { ui: { visibility: ['app'] } },
     },
     async (args) => {
-      const res = openLocalTarget(args);
+      const allowHtml = args.mode === 'open' && sessionExportedHtmlPaths.has(pathKey(args.target));
+      const res = openLocalTarget(args, { allowHtml });
       return {
         content: [{ type: 'text', text: `Opened (${res.mode}): ${res.target}` }],
         structuredContent: res,

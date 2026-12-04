@@ -126,11 +126,20 @@ function threadIconSvg() {
   return '<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 3.5h11v7.5H6.5L3.5 13.5V11H2.5z"/></svg>';
 }
 
-function renderFilePillHtml(info, label) {
+function renderFilePillHtml(info, label, options = {}) {
   const lineText = info.startLine
     ? (info.endLine && info.endLine !== info.startLine ? `L${info.startLine}-${info.endLine}` : `L${info.startLine}`)
     : '';
   const lineBadge = lineText ? `<span class="md-line-badge">${escapeHtml(lineText)}</span>` : '';
+  if (options.staticExport) {
+    const tooltip = `${info.path}${lineText ? ` (${lineText})` : ''}`;
+    return (
+      `<span class="md-link-pill md-file-pill" title="${escapeHtml(tooltip)}">` +
+      `${fileIconSvg(info.ext)}` +
+      `<span class="md-pill-label">${escapeHtml(label)}</span>` +
+      `${lineBadge}</span>`
+    );
+  }
   const tooltip = `${info.path}${lineText ? ` (${lineText})` : ''} — 点击预览或打开`;
   return (
     `<button type="button" class="md-link-pill md-file-pill" data-link-kind="file"` +
@@ -152,9 +161,21 @@ function renderThreadPillHtml(source, threadId, label, options = {}, asCard = fa
   const isBareId = !label || label === threadId || label.startsWith('子对话 ');
   const displayLabel = isBareId && resolvedTitle ? resolvedTitle : (label || resolvedTitle || threadId.slice(0, 8));
   const srcName = source === 'codex' ? 'Codex' : 'AGY';
-  const tooltip = `点击跳转到 ${srcName} 对话: ${displayLabel} (${threadId})`;
+  const tooltip = options.staticExport
+    ? `${srcName} 对话: ${displayLabel} (${threadId})`
+    : `点击跳转到 ${srcName} 对话: ${displayLabel} (${threadId})`;
 
   if (asCard) {
+    if (options.staticExport) {
+      return (
+        `<div class="md-thread-card" title="${escapeHtml(tooltip)}">` +
+        `<span class="md-thread-card-ico">${threadIconSvg()}</span>` +
+        `<span class="md-thread-card-body">` +
+        `<span class="md-thread-card-kicker">关联对话 · ${escapeHtml(srcName)}</span>` +
+        `<span class="md-thread-card-title">${escapeHtml(displayLabel)}</span>` +
+        `</span></div>`
+      );
+    }
     return (
       `<button type="button" class="md-thread-card" data-link-kind="thread"` +
       ` data-thread-source="${escapeHtml(source)}"` +
@@ -167,6 +188,15 @@ function renderThreadPillHtml(source, threadId, label, options = {}, asCard = fa
       `</span>` +
       `<span class="md-thread-card-go">打开 →</span>` +
       `</button>`
+    );
+  }
+
+  if (options.staticExport) {
+    return (
+      `<span class="md-link-pill md-thread-pill" title="${escapeHtml(tooltip)}">` +
+      `${threadIconSvg()}` +
+      `<span class="md-pill-label">${escapeHtml(displayLabel)}</span>` +
+      `</span>`
     );
   }
 
@@ -223,10 +253,16 @@ function renderInline(raw, options = {}) {
       const rawTarget = angleTarget || plainTarget || '';
       const info = classifyLinkTarget(rawTarget, options);
       if (!info) return stash(escapeHtml(label));
-      if (info.kind === 'file') return stash(renderFilePillHtml(info, label));
+      if (info.kind === 'file') return stash(renderFilePillHtml(info, label, options));
       if (info.kind === 'thread') return stash(renderThreadPillHtml(info.source, info.threadId, label, options, false));
       if (info.kind === 'web') return stash(renderWebLinkHtml(info.url, label));
       if (info.kind === 'customization') {
+        if (options.staticExport) {
+          return stash(
+            `<span class="md-link-pill md-custom-pill" title="${escapeHtml(info.rawTarget)}">` +
+            `<span class="md-pill-label">${escapeHtml(label)}</span></span>`
+          );
+        }
         return stash(
           `<button type="button" class="md-link-pill md-custom-pill" data-link-kind="copy"` +
           ` data-copy-text="${escapeHtml(info.rawTarget)}" title="点击复制 ${escapeHtml(info.rawTarget)}">` +
@@ -268,12 +304,22 @@ function renderInline(raw, options = {}) {
   return text;
 }
 
-function renderCodeBlock(lang, codeLines) {
+function renderCodeBlock(lang, codeLines, options = {}) {
   const code = codeLines.join('\n');
   const escaped = escapeHtml(code);
   const langLabel = escapeHtml((lang || 'text').trim());
   const lineCount = codeLines.length;
   const isLong = lineCount > 18;
+
+  if (options.staticExport) {
+    return `<div class="md-pre-wrap">
+    <div class="md-pre-head">
+      <span class="md-pre-lang">${langLabel}</span>
+      <span class="md-pre-meta">${lineCount} 行</span>
+    </div>
+    <pre class="md-pre"><code>${escaped}</code></pre>
+  </div>`;
+  }
 
   if (isLong) {
     return `<details class="md-pre-wrap md-pre-collapsible">
@@ -446,7 +492,7 @@ export function renderMarkdown(raw, options = {}) {
         codeLines.push(lines[i]);
         i++;
       }
-      html.push(renderCodeBlock(lang, codeLines));
+      html.push(renderCodeBlock(lang, codeLines, options));
       continue;
     }
 
