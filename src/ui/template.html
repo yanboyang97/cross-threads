@@ -1399,6 +1399,117 @@
     .pill-deployed { background: var(--codex-soft); color: var(--codex); }
     .pill-local-only { background: var(--bg-3); color: var(--fg-2); }
     .pill-err { background: var(--warn-soft); color: var(--warn); }
+    .pill-disabled { background: var(--bg-3); color: var(--fg-3); border: 1px dashed var(--bd-1); }
+
+    .host-card.is-disabled {
+      opacity: 0.78;
+      border-style: dashed;
+    }
+
+    .host-confirm-box {
+      border: 1px solid var(--warn);
+      background: var(--warn-soft);
+      border-radius: 8px;
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      font-size: 11.5px;
+      color: var(--fg-1);
+      line-height: 1.45;
+    }
+
+    .host-confirm-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      justify-content: flex-end;
+    }
+
+    .btn-danger {
+      background: var(--danger);
+      border-color: var(--danger);
+      color: #fff;
+    }
+    .btn-danger:hover:not(:disabled) { opacity: 0.9; }
+
+    .allowlist-sec {
+      border-top: 1px solid var(--bd-2);
+      padding-top: 10px;
+      margin-top: 4px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .allowlist-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 5px;
+    }
+
+    .allowlist-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 7px;
+      border-radius: 6px;
+      background: var(--bg-2);
+      border: 1px solid var(--bd-2);
+      font-size: 11px;
+      font-family: var(--mono);
+      color: var(--fg-2);
+      max-width: 100%;
+    }
+
+    .allowlist-chip span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      max-width: 260px;
+    }
+
+    .allowlist-chip button {
+      border: none;
+      background: transparent;
+      color: var(--fg-3);
+      cursor: pointer;
+      padding: 0 2px;
+      font-size: 12px;
+      line-height: 1;
+    }
+    .allowlist-chip button:hover { color: var(--danger); }
+
+    .search-meta-bar {
+      margin: 4px 8px 6px;
+      padding: 7px 9px;
+      border-radius: 8px;
+      background: var(--bg-2);
+      border: 1px solid var(--bd-2);
+      font-size: 11.5px;
+      color: var(--fg-2);
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      line-height: 1.4;
+    }
+
+    .search-meta-bar.has-warn {
+      border-color: var(--warn);
+      background: var(--warn-soft);
+    }
+
+    .search-meta-warn {
+      color: var(--warn);
+      font-weight: 550;
+    }
+
+    .search-meta-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
 
     .host-card-row {
       display: flex;

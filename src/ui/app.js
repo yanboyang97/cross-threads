@@ -19,13 +19,13 @@ const GENERAL_KEY = '__general__';
 const INITIAL_SHOW_PER_PROJECT = 10;
 const ToggleAuxPaneResultSchema = z.object({ isError: z.boolean().optional() }).passthrough();
 
-const mcpApp = new App({ name: 'Cross Threads', version: '0.5.3' }, {}, { autoResize: false });
+const mcpApp = new App({ name: 'Cross Threads', version: '0.5.4' }, {}, { autoResize: false });
 const detailReqGuard = createLatestRequestGuard();
 const listReqGuard = createLatestRequestGuard();
 const fileReqGuard = createLatestRequestGuard();
 
 const state = {
-  version: '0.5.3',
+  version: '0.5.4',
   serverVersion: '',
   localOnly: false,
   localHostname: '',
@@ -45,6 +45,10 @@ const state = {
   deployingHosts: new Set(),
   autoSyncTriggered: new Set(),
   hostsModalOpen: false,
+  pendingHostConfirm: null,
+  allowedReadDirs: {},
+  searchMeta: null,
+  scanningMore: false,
   selectedUid: '',
   detail: null,
   threadHistory: [],
@@ -539,6 +543,70 @@ function renderProjectGroupsInto(container, projects, threads, { hasQuery, attac
   return visibleProjects.length;
 }
 
+function renderSearchMetaBanner() {
+  const hasQuery = Boolean(state.query.trim());
+  if (!hasQuery || !state.searchMeta) return;
+  const sm = state.searchMeta;
+  const failed = sm.failedHosts || [];
+  const bar = document.createElement('div');
+  bar.className = 'search-meta-bar' + (failed.length ? ' has-warn' : '');
+
+  if (sm.deepSearch) {
+    const parts = [];
+    if (sm.localCoverage) {
+      const lc = sm.localCoverage;
+      parts.push(
+        `本机: 标题 ${lc.metadataScanned}/${lc.totalCandidates}，正文 ${lc.contentScannedThrough}/${lc.contentEligible}`
+      );
+    }
+    for (const rc of sm.remoteCoverage || []) {
+      parts.push(
+        `${rc.hostLabel}: 标题 ${rc.metadataScanned}/${rc.totalCandidates}，正文 ${rc.contentScannedThrough}/${rc.contentEligible}`
+      );
+    }
+    if (parts.length) {
+      const scope = document.createElement('div');
+      scope.textContent = `深度搜索范围 · ${parts.join(' ｜ ')}`;
+      bar.appendChild(scope);
+    }
+    if (failed.length) {
+      const warn = document.createElement('div');
+      warn.className = 'search-meta-warn';
+      warn.textContent = `⚠ 远端搜索失败（未纳入结果）：${failed.map((f) => `${f.hostLabel} (${f.error})`).join('；')}`;
+      bar.appendChild(warn);
+    }
+    if (sm.hasMoreContent && Number.isInteger(sm.nextScanOffset)) {
+      const acts = document.createElement('div');
+      acts.className = 'search-meta-actions';
+      const moreBtn = document.createElement('button');
+      moreBtn.type = 'button';
+      moreBtn.className = 'btn';
+      moreBtn.disabled = state.scanningMore;
+      moreBtn.textContent = state.scanningMore ? '正在扫描更早对话…' : '继续扫描更早正文';
+      moreBtn.addEventListener('click', () => {
+        fetchList({ deepSearch: true, scanOffset: sm.nextScanOffset, append: true });
+      });
+      acts.appendChild(moreBtn);
+      bar.appendChild(acts);
+    }
+  } else {
+    const row = document.createElement('div');
+    row.className = 'search-meta-actions';
+    const hint = document.createElement('span');
+    hint.textContent = '当前仅匹配标题与摘要，按 Enter 可扫描正文。';
+    const deepBtn = document.createElement('button');
+    deepBtn.type = 'button';
+    deepBtn.className = 'btn';
+    deepBtn.textContent = '深度搜索正文';
+    deepBtn.addEventListener('click', () => fetchList({ deepSearch: true }));
+    row.appendChild(hint);
+    row.appendChild(deepBtn);
+    bar.appendChild(row);
+  }
+
+  elTreeScroll.appendChild(bar);
+}
+
 function renderTree() {
   elSidebar.classList.toggle('can-quick-attach', state.capabilities.updateModelContext);
   elTreeScroll.innerHTML = '';
@@ -547,15 +615,20 @@ function renderTree() {
   const hasQuery = Boolean(state.query.trim());
   const showHostSections = !state.localOnly && state.remoteGroups.length > 0;
 
+  renderSearchMetaBanner();
+
   if (!showHostSections) {
     const rendered = renderProjectGroupsInto(elTreeScroll, state.local.projects, state.local.threads, {
       hasQuery,
       attachedSet,
     });
     if (rendered === 0) {
-      elTreeScroll.innerHTML = hasQuery
-        ? '<div class="empty-state"><div class="empty-title">没有找到匹配对话</div><div class="empty-sub">按 Enter 可执行全正文深度搜索</div></div>'
-        : '<div class="empty-state"><div class="empty-title">暂无本地对话</div></div>';
+      const empty = document.createElement('div');
+      empty.className = 'empty-state';
+      empty.innerHTML = hasQuery
+        ? `<div class="empty-title">${state.searchMeta?.hasMoreContent ? '当前已扫范围内未命中' : '没有找到匹配对话'}</div><div class="empty-sub">${state.searchMeta?.deepSearch ? (state.searchMeta?.hasMoreContent ? '可点击上方「继续扫描更早正文」向历史深处搜索' : '已完成全量标题与正文扫描') : '按 Enter 可执行全正文深度搜索'}</div>`
+        : '<div class="empty-title">暂无本地对话</div>';
+      elTreeScroll.appendChild(empty);
     }
     return;
   }
@@ -706,19 +779,26 @@ function renderTree() {
   }
 
   if (totalRenderedSections === 0 && hasQuery) {
-    elTreeScroll.innerHTML = '<div class="empty-state"><div class="empty-title">本机与远端均无匹配对话</div><div class="empty-sub">按 Enter 可跨本机与远端执行全正文深度搜索</div></div>';
+    const empty = document.createElement('div');
+    empty.className = 'empty-state';
+    const hasWarnOrMore = Boolean(state.searchMeta?.hasMoreContent || (state.searchMeta?.failedHosts || []).length > 0);
+    empty.innerHTML = `<div class="empty-title">${hasWarnOrMore ? '当前已扫范围内未命中' : '本机与远端均无匹配对话'}</div><div class="empty-sub">${state.searchMeta?.deepSearch ? (hasWarnOrMore ? '请注意上方未扫描范围或失败主机提示' : '已完成全量标题与正文扫描') : '按 Enter 可跨本机与远端执行全正文深度搜索'}</div>`;
+    elTreeScroll.appendChild(empty);
   }
 }
 
 function renderHostsModal() {
   elHostsOverlay.classList.toggle('open', state.hostsModalOpen);
-  if (!state.hostsModalOpen) return;
+  if (!state.hostsModalOpen) {
+    state.pendingHostConfirm = null;
+    return;
+  }
 
   elHostsDialogBody.innerHTML = '';
 
-  // Section 1: Managed (enabled) remote hosts
+  // Section 1: Managed remote hosts (enabled & disabled)
   const sec1 = document.createElement('div');
-  sec1.innerHTML = `<div class="hosts-sec-title"><span>已接入的 SSH 远端主机 (${state.managedHosts.length})</span><span style="font-weight:400;color:var(--fg-3)">支持同步索引与一键部署远端插件</span></div>`;
+  sec1.innerHTML = `<div class="hosts-sec-title"><span>已管理的 SSH 远端主机 (${state.managedHosts.length})</span><span style="font-weight:400;color:var(--fg-3)">部署/卸载与移除均需二次确认</span></div>`;
 
   if (state.managedHosts.length === 0) {
     const p = document.createElement('div');
@@ -728,16 +808,18 @@ function renderHostsModal() {
   }
 
   for (const h of state.managedHosts) {
+    const isEnabled = h.enabled !== false;
     const isSyncing = state.syncingHosts.has(h.id);
     const isDeploying = state.deployingHosts.has(h.id);
     const card = document.createElement('div');
-    card.className = 'host-card';
+    card.className = 'host-card' + (isEnabled ? '' : ' is-disabled');
 
     const top = document.createElement('div');
     top.className = 'host-card-top';
     top.innerHTML = `
       <span class="host-card-name">${escapeHtml(h.label)}</span>
       <span class="host-card-sub">${escapeHtml(h.id)}</span>
+      ${!isEnabled ? '<span class="pill-mini pill-disabled">已禁用（禁止读取/连接）</span>' : ''}
       ${
         h.remotePluginVersion
           ? `<span class="pill-mini pill-deployed">✓ 远端插件 v${escapeHtml(h.remotePluginVersion)}${h.remoteCodexConfigured ? ' (AGY+Codex)' : ''}</span>`
@@ -768,7 +850,7 @@ function renderHostsModal() {
             hostId: h.id,
             sshAlias: sel.value,
             label: h.label,
-            enabled: true,
+            enabled: isEnabled,
           });
           if (res.structuredContent?.panel) applyPanelPayload(res.structuredContent.panel);
           showToast(`已切换 ${h.label} 的连接别名为 ${sel.value}`);
@@ -780,10 +862,34 @@ function renderHostsModal() {
       row.appendChild(sel);
     }
 
+    const toggleBtn = document.createElement('button');
+    toggleBtn.type = 'button';
+    toggleBtn.className = 'btn';
+    toggleBtn.disabled = isSyncing || isDeploying;
+    toggleBtn.textContent = isEnabled ? '禁用' : '启用';
+    toggleBtn.title = isEnabled ? '禁用后所有读取、搜索与文件访问都会拒绝此主机' : '重新启用此远端主机';
+    toggleBtn.addEventListener('click', async () => {
+      try {
+        state.pendingHostConfirm = null;
+        const res = await callTool('app_manage_hosts', {
+          action: 'update',
+          hostId: h.id,
+          sshAlias: h.sshAlias,
+          label: h.label,
+          enabled: !isEnabled,
+        });
+        if (res.structuredContent?.panel) applyPanelPayload(res.structuredContent.panel);
+        showToast(isEnabled ? `已禁用远端主机 ${h.label}` : `已启用远端主机 ${h.label}`);
+      } catch (err) {
+        showToast('更新状态失败: ' + (err?.message || err));
+      }
+    });
+    row.appendChild(toggleBtn);
+
     const syncBtn = document.createElement('button');
     syncBtn.type = 'button';
     syncBtn.className = 'btn';
-    syncBtn.disabled = isSyncing;
+    syncBtn.disabled = isSyncing || !isEnabled;
     syncBtn.textContent = isSyncing ? '同步中…' : '同步索引';
     syncBtn.addEventListener('click', () => syncSingleHost(h.id, h.label));
     row.appendChild(syncBtn);
@@ -791,21 +897,27 @@ function renderHostsModal() {
     const deployBtn = document.createElement('button');
     deployBtn.type = 'button';
     deployBtn.className = 'btn btn-primary';
-    deployBtn.disabled = isDeploying;
+    deployBtn.disabled = isDeploying || !isEnabled;
     deployBtn.textContent = isDeploying
       ? '部署中…'
       : (h.remotePluginVersion ? '更新远端插件' : '一键部署远端插件');
-    deployBtn.title = '将该插件部署到远端主机的 ~/.gemini/config/plugins/ 与 ~/.codex/config.toml（方案 B）';
-    deployBtn.addEventListener('click', () => deployHost(h));
+    deployBtn.title = '将该插件部署到远端主机的 ~/.gemini/config/plugins/ 与 ~/.codex/config.toml（需确认）';
+    deployBtn.addEventListener('click', () => {
+      state.pendingHostConfirm = { action: 'deploy', host: h };
+      renderHostsModal();
+    });
     row.appendChild(deployBtn);
 
     if (h.remotePluginVersion) {
       const unBtn = document.createElement('button');
       unBtn.type = 'button';
       unBtn.className = 'btn btn-danger-ghost';
-      unBtn.disabled = isDeploying;
+      unBtn.disabled = isDeploying || !isEnabled;
       unBtn.textContent = '卸载远端';
-      unBtn.addEventListener('click', () => uninstallHost(h));
+      unBtn.addEventListener('click', () => {
+        state.pendingHostConfirm = { action: 'uninstall', host: h };
+        renderHostsModal();
+      });
       row.appendChild(unBtn);
     }
 
@@ -814,19 +926,55 @@ function renderHostsModal() {
     rmBtn.className = 'btn btn-danger-ghost';
     rmBtn.style.marginLeft = 'auto';
     rmBtn.textContent = '移除';
-    rmBtn.addEventListener('click', async () => {
-      try {
-        const res = await callTool('app_manage_hosts', { action: 'remove', hostId: h.id });
-        if (res.structuredContent?.panel) applyPanelPayload(res.structuredContent.panel);
-        showToast(`已移除 ${h.label}`);
-      } catch (err) {
-        showToast('移除失败: ' + (err?.message || err));
-      }
+    rmBtn.addEventListener('click', () => {
+      state.pendingHostConfirm = { action: 'remove', host: h };
+      renderHostsModal();
     });
     row.appendChild(rmBtn);
 
     card.appendChild(top);
     card.appendChild(row);
+
+    // Inline confirmation bar for sensitive/destructive host actions
+    if (state.pendingHostConfirm && state.pendingHostConfirm.host?.id === h.id) {
+      const act = state.pendingHostConfirm.action;
+      const box = document.createElement('div');
+      box.className = 'host-confirm-box';
+      const desc = document.createElement('div');
+      if (act === 'deploy') {
+        desc.textContent = `确认在远端「${h.label}」(${h.sshAlias}) 部署/更新 Cross Threads 插件？该操作会通过 SSH 写入远端 ~/.gemini/config/plugins/cross-threads/、~/.codex/skills/cross-threads/，并更新 ~/.codex/config.toml 中的 [mcp_servers.cross_threads] 配置块。`;
+      } else if (act === 'uninstall') {
+        desc.textContent = `确认从远端「${h.label}」(${h.sshAlias}) 卸载 Cross Threads 插件？该操作会删除远端 ~/.gemini/config/plugins/cross-threads/、~/.codex/skills/cross-threads/，并安全移除 ~/.codex/config.toml 中的 [mcp_servers.cross_threads] 配置块（其他 MCP 配置保持不变）。`;
+      } else {
+        desc.textContent = `确认从本地侧边栏移除远端主机「${h.label}」(${h.sshAlias}) 并清除本地缓存？（不会删除远端服务器上的数据或插件）`;
+      }
+      const actions = document.createElement('div');
+      actions.className = 'host-confirm-actions';
+      const cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.className = 'btn';
+      cancelBtn.textContent = '取消';
+      cancelBtn.addEventListener('click', () => {
+        state.pendingHostConfirm = null;
+        renderHostsModal();
+      });
+      const okBtn = document.createElement('button');
+      okBtn.type = 'button';
+      okBtn.className = act === 'deploy' ? 'btn btn-primary' : 'btn btn-danger';
+      okBtn.textContent = act === 'deploy' ? '确认部署' : (act === 'uninstall' ? '确认卸载' : '确认移除');
+      okBtn.addEventListener('click', async () => {
+        state.pendingHostConfirm = null;
+        if (act === 'deploy') await deployHost(h);
+        else if (act === 'uninstall') await uninstallHost(h);
+        else await removeHostConfirmed(h);
+      });
+      actions.appendChild(cancelBtn);
+      actions.appendChild(okBtn);
+      box.appendChild(desc);
+      box.appendChild(actions);
+      card.appendChild(box);
+    }
+
     sec1.appendChild(card);
   }
   elHostsDialogBody.appendChild(sec1);
@@ -905,6 +1053,109 @@ function renderHostsModal() {
   });
   sec3.appendChild(form);
   elHostsDialogBody.appendChild(sec3);
+
+  // Section 4: Per-host model file-read directory allowlist
+  const sec4 = document.createElement('div');
+  sec4.className = 'allowlist-sec';
+  sec4.innerHTML = `<div class="hosts-sec-title"><span>模型允许读取的额外目录白名单</span><span style="font-weight:400;color:var(--fg-3)">已索引项目目录与 Artifact 目录默认放行</span></div>`;
+  const hostChoices = [
+    { id: 'local', label: '本机 (local)' },
+    ...state.managedHosts.filter((h) => h.enabled !== false).map((h) => ({ id: h.id, label: `${h.label} (${h.sshAlias})` })),
+  ];
+  const allowMap = state.allowedReadDirs || {};
+  const chipsWrap = document.createElement('div');
+  chipsWrap.className = 'allowlist-chips';
+  let chipCount = 0;
+  for (const hc of hostChoices) {
+    for (const dir of allowMap[hc.id] || []) {
+      chipCount++;
+      const chip = document.createElement('span');
+      chip.className = 'allowlist-chip';
+      const txt = document.createElement('span');
+      txt.textContent = `${hc.id === 'local' ? '本机' : hc.label.split(' ')[0]}: ${dir}`;
+      txt.title = `${hc.label} → ${dir}`;
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.textContent = '×';
+      del.title = '从白名单移除';
+      del.addEventListener('click', async () => {
+        const nextMap = { ...allowMap };
+        nextMap[hc.id] = (nextMap[hc.id] || []).filter((d) => d !== dir);
+        if (!nextMap[hc.id].length) delete nextMap[hc.id];
+        try {
+          const saved = await callTool('app_save_prefs', { allowedReadDirs: nextMap });
+          state.allowedReadDirs = saved.structuredContent?.allowedReadDirs || nextMap;
+          renderHostsModal();
+          showToast('已更新允许读取目录白名单');
+        } catch (err) {
+          showToast('更新白名单失败: ' + (err?.message || err));
+        }
+      });
+      chip.appendChild(txt);
+      chip.appendChild(del);
+      chipsWrap.appendChild(chip);
+    }
+  }
+  if (chipCount === 0) {
+    const hint = document.createElement('div');
+    hint.style.cssText = 'font-size:11.5px;color:var(--fg-3);';
+    hint.textContent = '暂无额外白名单目录（如需让模型读取项目目录之外的论文/报告目录，可在此添加）。';
+    sec4.appendChild(hint);
+  } else {
+    sec4.appendChild(chipsWrap);
+  }
+
+  const allowForm = document.createElement('form');
+  allowForm.className = 'custom-host-form';
+  const hostSel = document.createElement('select');
+  hostSel.className = 'host-alias-select';
+  for (const hc of hostChoices) {
+    const opt = document.createElement('option');
+    opt.value = hc.id;
+    opt.textContent = hc.label;
+    hostSel.appendChild(opt);
+  }
+  const dirInput = document.createElement('input');
+  dirInput.type = 'text';
+  dirInput.className = 'host-text-input';
+  dirInput.placeholder = '输入目录路径，如 E:\\papers 或 /data/reports';
+  dirInput.style.cssText = 'flex:1.5;min-width:170px';
+  const addDirBtn = document.createElement('button');
+  addDirBtn.type = 'submit';
+  addDirBtn.className = 'btn';
+  addDirBtn.textContent = '+ 添加目录';
+  allowForm.appendChild(hostSel);
+  allowForm.appendChild(dirInput);
+  allowForm.appendChild(addDirBtn);
+  allowForm.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const targetHostId = hostSel.value || 'local';
+    const rawDir = dirInput.value.trim();
+    if (!rawDir) return;
+    const nextMap = { ...allowMap };
+    nextMap[targetHostId] = Array.from(new Set([...(nextMap[targetHostId] || []), rawDir]));
+    try {
+      const saved = await callTool('app_save_prefs', { allowedReadDirs: nextMap });
+      state.allowedReadDirs = saved.structuredContent?.allowedReadDirs || nextMap;
+      dirInput.value = '';
+      renderHostsModal();
+      showToast(`已将目录加入 ${targetHostId === 'local' ? '本机' : targetHostId} 读取白名单`);
+    } catch (err) {
+      showToast('添加白名单失败: ' + (err?.message || err));
+    }
+  });
+  sec4.appendChild(allowForm);
+  elHostsDialogBody.appendChild(sec4);
+}
+
+async function removeHostConfirmed(host) {
+  try {
+    const res = await callTool('app_manage_hosts', { action: 'remove', hostId: host.id, confirmed: true });
+    if (res.structuredContent?.panel) applyPanelPayload(res.structuredContent.panel);
+    showToast(`已移除 ${host.label}`);
+  } catch (err) {
+    showToast('移除失败: ' + (err?.message || err));
+  }
 }
 
 async function syncSingleHost(hostId, hostLabel) {
@@ -933,7 +1184,7 @@ async function deployHost(host) {
   renderHostsModal();
   showToast(`正在部署插件到 ${host.label}…`);
   try {
-    const res = await callTool('app_manage_hosts', { action: 'deploy', hostId: host.id });
+    const res = await callTool('app_manage_hosts', { action: 'deploy', hostId: host.id, confirmed: true });
     state.deployingHosts.delete(host.id);
     const sc = res.structuredContent;
     if (sc?.panel) applyPanelPayload(sc.panel);
@@ -951,7 +1202,7 @@ async function uninstallHost(host) {
   state.deployingHosts.add(host.id);
   renderHostsModal();
   try {
-    const res = await callTool('app_manage_hosts', { action: 'uninstall', hostId: host.id });
+    const res = await callTool('app_manage_hosts', { action: 'uninstall', hostId: host.id, confirmed: true });
     state.deployingHosts.delete(host.id);
     if (res.structuredContent?.panel) applyPanelPayload(res.structuredContent.panel);
     showToast(`已从 ${host.label} 卸载远端插件`);
@@ -1548,6 +1799,10 @@ function applyPanelPayload(payload) {
   if (typeof payload.includeCommentary === 'boolean') state.includeCommentary = payload.includeCommentary;
   if (typeof payload.exportDir === 'string') state.exportDir = payload.exportDir;
   if (typeof payload.defaultExportDir === 'string') state.defaultExportDir = payload.defaultExportDir;
+  if (payload.allowedReadDirs && typeof payload.allowedReadDirs === 'object') {
+    state.allowedReadDirs = payload.allowedReadDirs;
+  }
+  state.searchMeta = payload.searchMeta || null;
 
   initPrefsOnce(payload);
   syncExportDirControls({ syncInput: true });
@@ -1567,9 +1822,25 @@ function applyPanelPayload(payload) {
   }
 }
 
-async function fetchList({ deepSearch = false, persist = false } = {}) {
+function mergeUniqueThreads(prev = [], next = []) {
+  const seen = new Set(prev.map((t) => t.uid));
+  const out = [...prev];
+  for (const t of next) {
+    if (!seen.has(t.uid)) {
+      seen.add(t.uid);
+      out.push(t);
+    }
+  }
+  return out;
+}
+
+async function fetchList({ deepSearch = false, persist = false, scanOffset = 0, append = false } = {}) {
   const reqToken = listReqGuard.next();
   state.loadingList = true;
+  if (append) {
+    state.scanningMore = true;
+    renderTree();
+  }
   if (persist) persistPrefs();
   try {
     const res = await callTool('app_list_threads', {
@@ -1577,13 +1848,26 @@ async function fetchList({ deepSearch = false, persist = false } = {}) {
       query: state.query.trim() || undefined,
       deepSearch,
       limit: 200,
+      ...(scanOffset > 0 ? { scanOffset } : {}),
     });
     if (!listReqGuard.isCurrent(reqToken)) return;
     state.loadingList = false;
-    applyPanelPayload(res.structuredContent);
+    state.scanningMore = false;
+    const sc = res.structuredContent;
+    if (append && sc) {
+      const mergedLocal = mergeUniqueThreads(state.local?.threads || [], sc.local?.threads || []);
+      sc.local = { ...(sc.local || state.local), threads: mergedLocal };
+      const prevByHost = new Map((state.remoteGroups || []).map((g) => [g.host.id, g.threads || []]));
+      for (const rg of sc.remoteGroups || []) {
+        rg.threads = mergeUniqueThreads(prevByHost.get(rg.host.id) || [], rg.threads || []);
+      }
+    }
+    applyPanelPayload(sc);
   } catch (err) {
     if (!listReqGuard.isCurrent(reqToken)) return;
     state.loadingList = false;
+    state.scanningMore = false;
+    renderTree();
     showToast('读取失败: ' + (err?.message || err));
   }
 }

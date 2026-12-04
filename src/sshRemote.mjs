@@ -5,7 +5,7 @@ import { resolveTargetFilePath } from './fileReader.mjs';
 import { extractThreadLinks } from './links.mjs';
 import { REMOTE_AGENT_PY } from './remoteAgentPy.mjs';
 import { assertValidSshTarget, loadHostCache, loadHostRegistry, saveHostCache, upsertManagedHost } from './sshHosts.mjs';
-import { formatThreadCitation } from './unifiedIndex.mjs';
+import { budgetThreadTurnsAndCitation } from './unifiedIndex.mjs';
 
 const SSH_BASE_ARGS = [
   '-o', 'BatchMode=yes',
@@ -161,7 +161,19 @@ function decorateRemoteIndex(host, rawData, syncedAt) {
   };
 }
 
+function assertHostEnabled(host, action = '访问远端主机') {
+  if (!host || !host.sshAlias) {
+    throw new Error(`无法${action}：未提供有效的远端主机配置`);
+  }
+  if (host.enabled !== true) {
+    throw new Error(
+      `出于安全策略，禁止${action}：远端主机「${host.label || host.sshAlias}」尚未启用，请先在侧边栏「🌐 远端主机管理」中启用。`
+    );
+  }
+}
+
 export async function syncRemoteHost(host, { dataDir = '', includeArchived = false, limit = 160, indexOptions = {} } = {}) {
+  assertHostEnabled(host, '同步远端主机');
   try {
     const [rawIndex, probeInfo] = await Promise.all([
       runRemotePy(
@@ -187,7 +199,7 @@ export async function syncRemoteHost(host, { dataDir = '', includeArchived = fal
         id: host.id,
         sshAlias: host.sshAlias,
         label: host.label,
-        enabled: host.enabled,
+        enabled: true,
         lastSyncedAt: syncedAt,
         lastError: '',
         remotePluginVersion: probeInfo?.remotePluginVersion ?? host.remotePluginVersion ?? '',
@@ -205,7 +217,7 @@ export async function syncRemoteHost(host, { dataDir = '', includeArchived = fal
         id: host.id,
         sshAlias: host.sshAlias,
         label: host.label,
-        enabled: host.enabled,
+        enabled: true,
         lastError: msg,
       },
       indexOptions
@@ -216,6 +228,7 @@ export async function syncRemoteHost(host, { dataDir = '', includeArchived = fal
 }
 
 export async function readRemoteThread(host, params = {}) {
+  assertHostEnabled(host, '读取远端对话');
   const hasExplicitTurnIndices = Array.isArray(params.turnIndices) && params.turnIndices.length > 0;
   const includeCommentary =
     params.includeCommentary !== undefined
@@ -240,6 +253,10 @@ export async function readRemoteThread(host, params = {}) {
     : canonicalTurns.filter((t) => t.phase !== 'commentary');
   const mode = params.mode || 'full';
   const maxChars = Math.min(Math.max(Number(params.maxChars) || 32000, 1000), 120000);
+  const startTurnIndex =
+    params.startTurnIndex !== undefined && params.startTurnIndex !== null && params.startTurnIndex !== ''
+      ? Math.max(0, Number(params.startTurnIndex) || 0)
+      : null;
 
   let selectedTurns = visibleTurns;
   let totalTurns = visibleTurns.length;
@@ -248,6 +265,8 @@ export async function readRemoteThread(host, params = {}) {
     const pool = params.includeCommentary === false ? visibleTurns : canonicalTurns;
     selectedTurns = pool.filter((t) => set.has(t.index));
     totalTurns = pool.length;
+  } else if (startTurnIndex !== null) {
+    selectedTurns = visibleTurns.filter((t) => t.index >= startTurnIndex);
   } else if (mode === 'recent') {
     selectedTurns = visibleTurns.slice(-10);
   } else if (mode === 'digest' && visibleTurns.length > 8) {
@@ -266,25 +285,30 @@ export async function readRemoteThread(host, params = {}) {
     projectName: raw.thread?.projectName || '未归属项目',
   };
 
-  const links = extractThreadLinks(selectedTurns, threadMeta);
-  const formattedCitation = formatThreadCitation(threadMeta, selectedTurns, {
+  const applyBudgetToTurns = params.applyBudgetToTurns === true;
+  const budgeted = budgetThreadTurnsAndCitation(threadMeta, selectedTurns, {
     mode,
     maxChars,
     totalTurns,
-    links,
+    applyBudgetToTurns,
   });
 
   return {
     thread: threadMeta,
     memorySummary: raw.thread?.memorySummary || '',
     totalTurns,
-    turns: selectedTurns,
-    links,
-    formattedCitation,
+    turns: applyBudgetToTurns ? budgeted.turns : selectedTurns,
+    returnedTurns: applyBudgetToTurns ? budgeted.turns.length : selectedTurns.length,
+    truncated: budgeted.truncated,
+    maxChars,
+    nextTurnIndex: budgeted.nextTurnIndex,
+    links: budgeted.links,
+    formattedCitation: budgeted.formattedCitation,
   };
 }
 
 export async function readRemoteLinkedFile(host, params = {}) {
+  assertHostEnabled(host, '读取远端文件');
   const resolvedInfo = resolveTargetFilePath(params.target || params.path || '', {
     baseDir: params.baseDir || '',
   });
@@ -301,6 +325,8 @@ export async function readRemoteLinkedFile(host, params = {}) {
       page: params.page || 0,
       maxChars: params.maxChars || 24000,
       renderImage: Boolean(params.renderImage),
+      allowedRoots: Array.isArray(params.allowedRoots) ? params.allowedRoots : [],
+      enforceAllowedRoots: Boolean(params.enforceAllowedRoots),
     },
     22000
   );
@@ -329,51 +355,420 @@ export async function readRemoteLinkedFile(host, params = {}) {
 }
 
 export async function searchRemoteHost(host, params = {}) {
+  assertHostEnabled(host, '搜索远端对话');
   const raw = await runRemotePy(
     host.sshAlias,
     'search',
     {
       query: params.query,
+      project: params.project || '',
       source: params.source || 'all',
+      includeArchived: Boolean(params.includeArchived),
       limit: params.limit || 20,
+      scanOffset: Math.max(0, Number(params.scanOffset) || 0),
+      scanLimit: params.scanLimit ? Math.min(Math.max(Number(params.scanLimit), 5), 150) : 35,
       projectLabelHints: host.projectLabelHints || {},
     },
     20000
   );
   const hostLabel = host.label || host.sshAlias;
-  return (raw.threads || []).map((t) => ({
+  const threads = (raw.threads || []).map((t) => ({
     ...t,
     hostId: host.id,
     hostLabel,
     uid: `ssh:${host.id}:${t.source}:${t.id}`,
     projectKey: `ssh:${host.id}:${t.projectKey}`,
   }));
+  return {
+    hostId: host.id,
+    hostLabel,
+    threads,
+    totalMatching: raw.totalMatching ?? threads.length,
+    coverage: raw.coverage || null,
+  };
 }
 
-/**
- * Resolve host object from flexible user identifier (hostId, sshAlias, label, or alias),
- * matching in strict specificity order so distinct routes never cross-match.
- */
-export function resolveHost(dataDir, hostQuery, options = {}) {
-  if (!hostQuery || hostQuery === 'local') return null;
-  const reg = loadHostRegistry(dataDir, options);
-  const q = String(hostQuery).trim().toLowerCase();
-  const all = [...reg.hosts, ...reg.available];
+function matchHostInList(list, hostQuery) {
+  const q = String(hostQuery || '').trim().toLowerCase();
+  if (!q) return null;
   return (
-    all.find((h) => h.id.toLowerCase() === q) ||
-    all.find((h) => h.sshAlias.toLowerCase() === q) ||
-    all.find((h) => h.label.toLowerCase() === q) ||
-    all.find((h) => (h.aliases || []).some((a) => a.toLowerCase() === q)) ||
+    list.find((h) => h.id.toLowerCase() === q) ||
+    list.find((h) => h.sshAlias.toLowerCase() === q) ||
+    list.find((h) => h.label.toLowerCase() === q) ||
+    list.find((h) => (h.aliases || []).some((a) => a.toLowerCase() === q)) ||
     null
   );
 }
 
-const REMOTE_INSTALL_PY = String.raw`# -*- coding: utf-8 -*-
-import base64, json, os, re, shutil, subprocess, sys
+/**
+ * Resolve ONLY an explicitly enabled managed host.
+ * All remote read/search/sync/export/file-read/deploy/uninstall operations MUST use this.
+ */
+export function resolveEnabledHost(dataDir, hostQuery, options = {}) {
+  if (!hostQuery || hostQuery === 'local') return null;
+  const reg = loadHostRegistry(dataDir, options);
+  const enabledHosts = reg.hosts.filter((h) => h.enabled === true);
+  return matchHostInList(enabledHosts, hostQuery);
+}
+
+/**
+ * Resolve across all known hosts (managed + disabled + discovered `~/.ssh/config`),
+ * strictly for discovery/onboarding metadata lookup (NEVER for executing remote reads).
+ */
+export function resolveKnownHost(dataDir, hostQuery, options = {}) {
+  if (!hostQuery || hostQuery === 'local') return null;
+  const reg = loadHostRegistry(dataDir, options);
+  return matchHostInList([...reg.hosts, ...reg.available], hostQuery);
+}
+
+/**
+ * Safe-by-default host resolver: returns ONLY enabled managed hosts unless
+ * `{ enabledOnly: false }` is explicitly requested for discovery metadata lookup.
+ */
+export function resolveHost(dataDir, hostQuery, options = {}) {
+  if (options && options.enabledOnly === false) {
+    return resolveKnownHost(dataDir, hostQuery, options);
+  }
+  return resolveEnabledHost(dataDir, hostQuery, options);
+}
+
+export function explainHostAccessError(dataDir, hostQuery, options = {}) {
+  const reg = loadHostRegistry(dataDir, options);
+  const disabled = matchHostInList(
+    reg.hosts.filter((h) => h.enabled !== true),
+    hostQuery
+  );
+  if (disabled) {
+    return `远端主机「${disabled.label || hostQuery}」已被禁用，禁止读取或连接；请先在 Cross Threads 侧边栏「🌐 远端主机管理」中启用。`;
+  }
+  const available = matchHostInList(reg.available, hostQuery);
+  if (available) {
+    return `远端主机「${available.label || hostQuery}」尚未接入 Cross Threads（仅在 ~/.ssh/config 中发现），禁止直接读取或连接；请先在侧边栏「🌐 远端主机管理」中手动接入。`;
+  }
+  return `未找到已启用的远端主机: ${hostQuery}`;
+}
+
+export const REMOTE_INSTALL_PY = String.raw`# -*- coding: utf-8 -*-
+import base64, json, os, re, shutil, subprocess, sys, tempfile
 
 HOME = os.path.expanduser("~")
 PLUGIN_DIR = os.path.join(HOME, ".gemini", "config", "plugins", "cross-threads")
 CODEX_DIR = os.environ.get("CODEX_HOME") or os.path.join(HOME, ".codex")
+
+try:
+    import tomllib as _tomllib
+except Exception:
+    _tomllib = None
+
+
+def _parse_toml_basic_string(line, start_idx):
+    i = start_idx + 1
+    out = []
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if ch == "\\":
+            if i + 1 >= n:
+                raise ValueError("Unterminated escape in TOML basic string")
+            nxt = line[i + 1]
+            esc = {"b": "\b", "t": "\t", "n": "\n", "f": "\f", "r": "\r", '"': '"', "\\": "\\"}
+            if nxt in esc:
+                out.append(esc[nxt])
+                i += 2
+            elif nxt == "u":
+                hx = line[i + 2 : i + 6]
+                if not re.match(r"^[0-9A-Fa-f]{4}$", hx):
+                    raise ValueError("Invalid \\u escape in TOML string")
+                out.append(chr(int(hx, 16)))
+                i += 6
+            elif nxt == "U":
+                hx = line[i + 2 : i + 10]
+                if not re.match(r"^[0-9A-Fa-f]{8}$", hx):
+                    raise ValueError("Invalid \\U escape in TOML string")
+                out.append(chr(int(hx, 16)))
+                i += 10
+            else:
+                raise ValueError("Invalid escape \\" + nxt + " in TOML basic string")
+            continue
+        if ch == '"':
+            return "".join(out), i + 1
+        out.append(ch)
+        i += 1
+    raise ValueError("Unterminated TOML basic string")
+
+
+def _parse_toml_literal_string(line, start_idx):
+    end_idx = line.find("'", start_idx + 1)
+    if end_idx < 0:
+        raise ValueError("Unterminated TOML literal string")
+    return line[start_idx + 1 : end_idx], end_idx + 1
+
+
+def _parse_toml_header_line(line):
+    i = 0
+    n = len(line)
+    while i < n and line[i] in (" ", "\t"):
+        i += 1
+    if i >= n or line[i] != "[":
+        return None
+    is_array = (i + 1 < n and line[i + 1] == "[")
+    i += 2 if is_array else 1
+
+    segments = []
+    while True:
+        while i < n and line[i] in (" ", "\t"):
+            i += 1
+        if i >= n:
+            raise ValueError("Invalid TOML table header: " + line)
+        ch = line[i]
+        if ch == '"':
+            val, i = _parse_toml_basic_string(line, i)
+            segments.append(val)
+        elif ch == "'":
+            val, i = _parse_toml_literal_string(line, i)
+            segments.append(val)
+        else:
+            m = re.match(r"[A-Za-z0-9_-]+", line[i:])
+            if not m:
+                raise ValueError("Invalid key in TOML table header: " + line)
+            segments.append(m.group(0))
+            i += len(m.group(0))
+        while i < n and line[i] in (" ", "\t"):
+            i += 1
+        if i < n and line[i] == ".":
+            i += 1
+            continue
+        break
+
+    close_tok = "]]" if is_array else "]"
+    if line[i : i + len(close_tok)] != close_tok:
+        raise ValueError("Unclosed TOML table header: " + line)
+    i += len(close_tok)
+    trailing = line[i:].strip()
+    if trailing and not trailing.startswith("#"):
+        raise ValueError("Unexpected trailing tokens after TOML table header: " + line)
+    return {"segments": segments, "isArrayTable": is_array}
+
+
+def _scan_toml_line_state(line, state, line_no):
+    i = 0
+    n = len(line)
+    saw_eq = False
+    while i < n:
+        if state["multiline"]:
+            delim = state["multiline"]
+            if delim == '"""' and line[i] == "\\":
+                i += 2
+                continue
+            if line.startswith(delim, i):
+                i += 3
+                q = delim[0]
+                extra = 0
+                while extra < 2 and i < n and line[i] == q:
+                    i += 1
+                    extra += 1
+                state["multiline"] = None
+                continue
+            i += 1
+            continue
+        ch = line[i]
+        if ch == "#":
+            break
+        if ch == '"' and line.startswith('"""', i):
+            state["multiline"] = '"""'
+            i += 3
+            continue
+        if ch == "'" and line.startswith("'''", i):
+            state["multiline"] = "'''"
+            i += 3
+            continue
+        if ch == '"':
+            _, i = _parse_toml_basic_string(line, i)
+            continue
+        if ch == "'":
+            _, i = _parse_toml_literal_string(line, i)
+            continue
+        if ch == "[":
+            state["brackets"] += 1
+        elif ch == "]":
+            state["brackets"] -= 1
+            if state["brackets"] < 0:
+                raise ValueError("Unmatched ']' on TOML line " + str(line_no))
+        elif ch == "{":
+            state["braces"] += 1
+        elif ch == "}":
+            state["braces"] -= 1
+            if state["braces"] < 0:
+                raise ValueError("Unmatched '}' on TOML line " + str(line_no))
+        elif ch == "=" and state["brackets"] == 0 and state["braces"] == 0:
+            saw_eq = True
+        i += 1
+    return saw_eq
+
+
+def scan_toml_structure(raw_content):
+    has_bom = raw_content.startswith("\ufeff")
+    body = raw_content[1:] if has_bom else raw_content
+    eol = "\r\n" if "\r\n" in body else "\n"
+    lines = re.split(r"\r?\n", body)
+    state = {"multiline": None, "brackets": 0, "braces": 0}
+    tables = []
+    for idx, line in enumerate(lines):
+        line_no = idx + 1
+        at_top = state["multiline"] is None and state["brackets"] == 0 and state["braces"] == 0
+        if at_top:
+            trimmed = line.strip()
+            if not trimmed or trimmed.startswith("#"):
+                continue
+            if trimmed.startswith("["):
+                hdr = _parse_toml_header_line(line)
+                tables.append({"lineIndex": idx, "segments": hdr["segments"], "isArrayTable": hdr["isArrayTable"]})
+                continue
+            if not _scan_toml_line_state(line, state, line_no):
+                raise ValueError("Invalid TOML statement on line " + str(line_no))
+            continue
+        _scan_toml_line_state(line, state, line_no)
+
+    if state["multiline"] is not None:
+        raise ValueError("Unterminated TOML multiline string")
+    if state["brackets"] != 0:
+        raise ValueError("Unterminated TOML array")
+    if state["braces"] != 0:
+        raise ValueError("Unterminated TOML inline table")
+    if _tomllib is not None:
+        _tomllib.loads(body)
+    return {"hasBom": has_bom, "eol": eol, "lines": lines, "tables": tables}
+
+
+def _table_matches(segs, target, include_subtables=False):
+    if include_subtables:
+        if len(segs) < len(target):
+            return False
+    elif len(segs) != len(target):
+        return False
+    return segs[: len(target)] == target
+
+
+def _table_sig(t):
+    pfx = "[[" if t["isArrayTable"] else "["
+    sfx = "]]" if t["isArrayTable"] else "]"
+    return pfx + ".".join([json.dumps(s) for s in t["segments"]]) + sfx
+
+
+def _span_end(lines, tables, idx):
+    has_next = (idx + 1) < len(tables)
+    end = tables[idx + 1]["lineIndex"] if has_next else len(lines)
+    if not has_next:
+        return end
+    cur = end - 1
+    while cur > tables[idx]["lineIndex"] and lines[cur].strip().startswith("#"):
+        cur -= 1
+    if cur < end - 1 and lines[cur].strip() == "":
+        end = cur + 1
+    return end
+
+
+def _finalize_toml(lines, meta):
+    out = list(lines)
+    while out and out[-1].strip() == "":
+        out.pop()
+    while out and out[0].strip() == "":
+        out.pop(0)
+    txt = (meta["eol"].join(out) + meta["eol"]) if out else ""
+    return ("\ufeff" if meta["hasBom"] else "") + txt
+
+
+def remove_toml_table_block(raw_content, target_segs, include_subtables=True):
+    before = scan_toml_structure(raw_content)
+    matched = [i for i, t in enumerate(before["tables"]) if _table_matches(t["segments"], target_segs, include_subtables)]
+    if not matched:
+        return False, raw_content
+    rm = set()
+    for idx in matched:
+        start = before["tables"][idx]["lineIndex"]
+        end = _span_end(before["lines"], before["tables"], idx)
+        for ln in range(start, end):
+            rm.add(ln)
+        if start > 0 and before["lines"][start - 1].strip() == "":
+            rm.add(start - 1)
+    kept = [ln for i, ln in enumerate(before["lines"]) if i not in rm]
+    updated = _finalize_toml(kept, before)
+    after = scan_toml_structure(updated)
+    exp_non = [_table_sig(t) for t in before["tables"] if not _table_matches(t["segments"], target_segs, include_subtables)]
+    act_non = [_table_sig(t) for t in after["tables"] if not _table_matches(t["segments"], target_segs, include_subtables)]
+    if exp_non != act_non:
+        raise ValueError("TOML safety check failed: non-target tables changed during removal")
+    return True, updated
+
+
+def upsert_toml_table_block(raw_content, target_segs, block_text):
+    before = scan_toml_structure(raw_content)
+    block_lines = re.split(r"\r?\n", block_text.strip())
+    scan_toml_structure("\n".join(block_lines) + "\n")
+    exact = [i for i, t in enumerate(before["tables"]) if _table_matches(t["segments"], target_segs, False)]
+    if not exact:
+        base = list(before["lines"])
+        while base and base[-1].strip() == "":
+            base.pop()
+        next_lines = (base + [""] + block_lines) if base else block_lines
+    else:
+        first_start = before["tables"][exact[0]]["lineIndex"]
+        rm = set()
+        for idx in exact:
+            start = before["tables"][idx]["lineIndex"]
+            end = _span_end(before["lines"], before["tables"], idx)
+            for ln in range(start, end):
+                rm.add(ln)
+        next_lines = []
+        for ln, text_line in enumerate(before["lines"]):
+            if ln == first_start:
+                if next_lines and next_lines[-1].strip() != "":
+                    next_lines.append("")
+                next_lines.extend(block_lines)
+                next_lines.append("")
+            if ln not in rm:
+                next_lines.append(text_line)
+    updated = _finalize_toml(next_lines, before)
+    after = scan_toml_structure(updated)
+    exp_non = [_table_sig(t) for t in before["tables"] if not _table_matches(t["segments"], target_segs, False)]
+    act_non = [_table_sig(t) for t in after["tables"] if not _table_matches(t["segments"], target_segs, False)]
+    if exp_non != act_non:
+        raise ValueError("TOML safety check failed: non-target tables changed during upsert")
+    return updated != raw_content, updated
+
+
+def atomic_write_text(file_path, content):
+    parent = os.path.dirname(file_path) or "."
+    os.makedirs(parent, exist_ok=True)
+    mode = None
+    if os.path.exists(file_path):
+        try:
+            mode = os.stat(file_path).st_mode & 0o777
+        except Exception:
+            mode = None
+    fd, tmp_path = tempfile.mkstemp(prefix="." + os.path.basename(file_path) + ".tmp.", dir=parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except Exception:
+                pass
+        if mode is not None:
+            try:
+                os.chmod(tmp_path, mode)
+            except Exception:
+                pass
+        os.replace(tmp_path, file_path)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except Exception:
+            pass
+        raise
+
 
 payload = json.loads(sys.stdin.read())
 mode = payload.get("mode", "install")
@@ -391,10 +786,16 @@ if mode == "uninstall":
     if os.path.isfile(cfg):
         with open(cfg, "r", encoding="utf-8", errors="replace") as f:
             txt = f.read()
-        new_txt = re.sub(r"\n?\[mcp_servers\.cross_threads\][\s\S]*?(?=\n\[|\Z)", "", txt)
-        if new_txt != txt:
-            with open(cfg, "w", encoding="utf-8") as f:
-                f.write(new_txt.rstrip() + "\n")
+        try:
+            changed, new_txt = remove_toml_table_block(txt, ["mcp_servers", "cross_threads"], include_subtables=True)
+        except Exception as e:
+            sys.stdout.write(json.dumps({"ok": False, "error": "安全中止卸载 config.toml 更新: " + str(e), "removed": removed}, ensure_ascii=True))
+            sys.exit(0)
+        if changed:
+            bak = cfg + ".bak.cross-threads"
+            if not os.path.exists(bak):
+                atomic_write_text(bak, txt)
+            atomic_write_text(cfg, new_txt)
             removed.append("config.toml:[mcp_servers.cross_threads]")
     sys.stdout.write(json.dumps({"ok": True, "removed": removed}, ensure_ascii=True))
     sys.exit(0)
@@ -446,9 +847,7 @@ mcp_cfg = {
         }
     }
 }
-with open(os.path.join(PLUGIN_DIR, "mcp_config.json"), "w", encoding="utf-8") as f:
-    json.dump(mcp_cfg, f, indent=2, ensure_ascii=False)
-    f.write("\n")
+atomic_write_text(os.path.join(PLUGIN_DIR, "mcp_config.json"), json.dumps(mcp_cfg, indent=2, ensure_ascii=False) + "\n")
 
 # Configure remote Codex if ~/.codex exists
 codex_configured = False
@@ -461,23 +860,25 @@ if os.path.isdir(CODEX_DIR):
     cfg = os.path.join(CODEX_DIR, "config.toml")
     server_js = os.path.join(PLUGIN_DIR, "dist", "server.mjs")
     block = (
-        "\n[mcp_servers.cross_threads]\n"
+        "[mcp_servers.cross_threads]\n"
         + "command = " + json.dumps(node_path) + "\n"
         + "args = [" + json.dumps(server_js) + ', "--local-only"]\n'
-        + "startup_timeout_sec = 30\n"
+        + "startup_timeout_sec = 30"
     )
     existing = ""
     if os.path.isfile(cfg):
         with open(cfg, "r", encoding="utf-8", errors="replace") as f:
             existing = f.read()
-    if "[mcp_servers.cross_threads]" in existing:
-        updated = re.sub(r"\n?\[mcp_servers\.cross_threads\][\s\S]*?(?=\n\[|\Z)", "\n" + block.strip(), existing)
-        with open(cfg, "w", encoding="utf-8") as f:
-            f.write(updated.strip() + "\n")
-    else:
-        sep = "" if (not existing or existing.endswith("\n")) else "\n"
-        with open(cfg, "w", encoding="utf-8") as f:
-            f.write(existing + sep + block)
+    try:
+        changed, updated = upsert_toml_table_block(existing, ["mcp_servers", "cross_threads"], block)
+    except Exception as e:
+        sys.stdout.write(json.dumps({"ok": False, "error": "安全中止更新远端 config.toml: " + str(e)}, ensure_ascii=True))
+        sys.exit(0)
+    if changed or not os.path.isfile(cfg):
+        bak = cfg + ".bak.cross-threads"
+        if existing and not os.path.exists(bak):
+            atomic_write_text(bak, existing)
+        atomic_write_text(cfg, updated)
     codex_configured = True
 
 # Run smoke test on deployed remote server (keep stdout/stderr separate so Node ExperimentalWarning doesn't corrupt JSON)
@@ -519,6 +920,7 @@ sys.stdout.write(json.dumps({
  * to any SSH remote host cleanly and idempotently.
  */
 export async function deployRemoteHost(host, { pluginRootDir, dataDir = '', indexOptions = {} }) {
+  assertHostEnabled(host, '部署远端插件');
   const requiredFiles = [
     'dist/server.mjs',
     'dist/app.html',
@@ -537,7 +939,7 @@ export async function deployRemoteHost(host, { pluginRootDir, dataDir = '', inde
     files[rel] = fs.readFileSync(abs).toString('base64');
   }
 
-  let version = '0.5.3';
+  let version = '0.5.4';
   try {
     version = JSON.parse(fs.readFileSync(path.join(pluginRootDir, 'plugin.json'), 'utf8')).version || version;
   } catch {}
@@ -568,6 +970,7 @@ export async function deployRemoteHost(host, { pluginRootDir, dataDir = '', inde
 }
 
 export async function uninstallRemoteHost(host, { dataDir = '', indexOptions = {} } = {}) {
+  assertHostEnabled(host, '卸载远端插件');
   const payloadJson = JSON.stringify({ mode: 'uninstall' });
   const pyB64 = Buffer.from(REMOTE_INSTALL_PY, 'utf8').toString('base64');
   const remoteCmd = `python3 -c "import base64; exec(base64.b64decode('${pyB64}').decode('utf-8'))"`;

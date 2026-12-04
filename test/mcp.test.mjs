@@ -15,11 +15,15 @@ import { buildReadThreadPointerCall } from '../src/ui/controller.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const serverPath = path.resolve(__dirname, '..', 'dist', 'server.mjs');
 
-test('bundled dist/server.mjs exposes v0.5.3 MCP tools, read_linked_file, export_thread, SSH manager, MCP App entrypoints, and ui:// HTML resource', async () => {
+test('bundled dist/server.mjs exposes v0.5.4 MCP tools, read_linked_file, export_thread, SSH manager, MCP App entrypoints, and ui:// HTML resource', async () => {
   const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'cross-threads-mcp-'));
+  const allowedDir = path.join(tmpData, 'allowed-project');
+  const outsideDir = path.join(tmpData, 'outside-dir');
+  fs.mkdirSync(allowedDir, { recursive: true });
+  fs.mkdirSync(outsideDir, { recursive: true });
   const transport = new StdioClientTransport({
     command: process.execPath,
-    args: [serverPath, `--data_dir=${tmpData}`],
+    args: [serverPath, `--data_dir=${tmpData}`, `--allowed_dir=${allowedDir}`],
     stderr: 'pipe',
   });
   const client = new Client({ name: 'test-client', version: '1.0.0' }, {});
@@ -94,34 +98,87 @@ test('bundled dist/server.mjs exposes v0.5.3 MCP tools, read_linked_file, export
     const callRes = await client.callTool({ name: 'open_threads_panel', arguments: {} });
     assert.ok(!callRes.isError, 'open_threads_panel({}) should not error');
     assert.ok(callRes.structuredContent, 'structuredContent must be returned');
-    assert.equal(callRes.structuredContent.version, '0.5.3');
+    assert.equal(callRes.structuredContent.version, '0.5.4');
     assert.equal(callRes.structuredContent.localOnly, false);
     assert.ok(Array.isArray(callRes.structuredContent.projects));
     assert.ok(Array.isArray(callRes.structuredContent.threads));
     assert.ok(Array.isArray(callRes.structuredContent.remoteGroups));
 
-    // Verify read_linked_file end-to-end (text file with line anchor + directory + secret block)
-    const sampleFile = path.join(tmpData, 'demo.md');
+    // Verify manage_remote_hosts only exposes safe model actions (list/sync), never deploy/uninstall/add/remove
+    const manageTool = byName.get('manage_remote_hosts');
+    const manageActions = manageTool?.inputSchema?.properties?.action?.enum || [];
+    assert.deepEqual([...manageActions].sort(), ['list', 'sync']);
+
+    // Verify read_linked_file & thread-file:// enforce per-host allowlist + realpath symlink & secret protection
+    const sampleFile = path.join(allowedDir, 'demo.md');
+    const outsideFile = path.join(outsideDir, 'secret-outside.md');
     fs.writeFileSync(sampleFile, 'alpha\nbeta\ngamma\n', 'utf8');
+    fs.writeFileSync(outsideFile, 'do not leak outside\n', 'utf8');
+
     const fileRes = await client.callTool({
       name: 'read_linked_file',
       arguments: { target: `${sampleFile}#L2-L3` },
     });
-    assert.ok(!fileRes.isError, 'read_linked_file should succeed on regular local file');
+    assert.ok(!fileRes.isError, 'read_linked_file should succeed inside allowed directory');
     assert.match(fileRes.content[0].text, /2: beta/);
     assert.equal(fileRes.structuredContent.highlightStartLine, 2);
     assert.equal(fileRes.structuredContent.highlightEndLine, 3);
 
-    // Verify thread-file:// resource template works
+    // Verify thread-file:// succeeds inside allowed directory
     const resRead = await client.readResource({
       uri: `thread-file://local/${encodeURIComponent(sampleFile)}`,
     });
     assert.match(resRead.contents[0].text, /2: beta/);
 
-    // Verify secret path is rejected via MCP tool
+    // Verify files outside allowed directory are BLOCKED by BOTH read_linked_file and thread-file://
+    const blockedOutside = await client.callTool({
+      name: 'read_linked_file',
+      arguments: { target: outsideFile },
+    });
+    assert.equal(blockedOutside.isError, true);
+    await assert.rejects(
+      () => client.readResource({ uri: `thread-file://local/${encodeURIComponent(outsideFile)}` }),
+      /不在允许范围内/
+    );
+
+    // Verify parent traversal (`..`) out of allowed directory is BLOCKED by BOTH entrypoints
+    const traversalTarget = path.join(allowedDir, '..', 'outside-dir', 'secret-outside.md');
+    const blockedTraversal = await client.callTool({
+      name: 'read_linked_file',
+      arguments: { target: traversalTarget },
+    });
+    assert.equal(blockedTraversal.isError, true);
+    await assert.rejects(
+      () => client.readResource({ uri: `thread-file://local/${encodeURIComponent(traversalTarget)}` }),
+      /不在允许范围内/
+    );
+
+    // Verify symlink/junction escaping allowed directory is BLOCKED by BOTH entrypoints (when OS allows creating symlinks)
+    const escapeJunction = path.join(allowedDir, 'jump-outside');
+    let createdEscapeLink = false;
+    try {
+      fs.symlinkSync(outsideDir, escapeJunction, process.platform === 'win32' ? 'junction' : 'dir');
+      createdEscapeLink = true;
+    } catch (err) {
+      if (err?.code !== 'EPERM') throw err;
+    }
+    if (createdEscapeLink) {
+      const escapedTarget = path.join(escapeJunction, 'secret-outside.md');
+      const blockedEscape = await client.callTool({
+        name: 'read_linked_file',
+        arguments: { target: escapedTarget },
+      });
+      assert.equal(blockedEscape.isError, true);
+      await assert.rejects(
+        () => client.readResource({ uri: `thread-file://local/${encodeURIComponent(escapedTarget)}` }),
+        /不在允许范围内/
+      );
+    }
+
+    // Verify secret path inside allowed directory is STILL rejected via MCP tool
     const blockedRes = await client.callTool({
       name: 'read_linked_file',
-      arguments: { target: path.join(tmpData, '.env') },
+      arguments: { target: path.join(allowedDir, '.env') },
     });
     assert.equal(blockedRes.isError, true);
   } finally {
@@ -136,7 +193,7 @@ test('bundled dist/server.mjs supports --local-only mode and --smoke-test for re
   });
   const smoke = JSON.parse(smokeRaw.trim());
   assert.equal(smoke.ok, true);
-  assert.equal(smoke.version, '0.5.3');
+  assert.equal(smoke.version, '0.5.4');
 
   const transport = new StdioClientTransport({
     command: process.execPath,
@@ -345,6 +402,228 @@ test('in-memory MCP isolates corrupt/missing-column Antigravity DB from Codex re
       });
       assert.equal(citedComm.structuredContent.turns.length, 1);
       assert.equal(citedComm.structuredContent.turns[0].text, '中间过程说明：正在检查文件');
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('in-memory MCP enforces enabled-host checks, confirmed UI deploy/uninstall, failed-host search reporting, and unified read_thread maxChars budget', async () => {
+  await ensureSqliteReady();
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cross-threads-sec-mcp-'));
+  try {
+    const agyAppDir = path.join(tmpRoot, 'agy_app');
+    const agyConfigDir = path.join(tmpRoot, 'agy_cfg');
+    const codexDir = path.join(tmpRoot, 'codex');
+    const dataDir = path.join(tmpRoot, 'data');
+    const sshConfigPath = path.join(tmpRoot, 'ssh_config');
+    fs.mkdirSync(path.join(agyAppDir, 'brain', 'agy-big', '.system_generated', 'logs'), { recursive: true });
+    fs.mkdirSync(agyConfigDir, { recursive: true });
+    fs.mkdirSync(codexDir, { recursive: true });
+    fs.mkdirSync(dataDir, { recursive: true });
+
+    // Create a 50,017-char turn to verify unified maxChars budget across content + structuredContent.turns
+    const hugeBody = 'X'.repeat(50017);
+    fs.writeFileSync(
+      path.join(agyAppDir, 'brain', 'agy-big', '.system_generated', 'logs', 'transcript_full.jsonl'),
+      [
+        JSON.stringify({ type: 'USER_INPUT', created_at: '2026-12-01T10:00:00Z', content: `<USER_REQUEST>${hugeBody}</USER_REQUEST>` }),
+        JSON.stringify({ type: 'PLANNER_RESPONSE', created_at: '2026-12-01T10:00:05Z', content: 'Follow-up turn 2' }),
+      ].join('\n'),
+      'utf8'
+    );
+
+    // Three SSH hosts: enabled-box (enabled), disabled-box (managed but disabled), unapproved-box (available only)
+    fs.writeFileSync(
+      sshConfigPath,
+      [
+        'Host enabled-box',
+        '  HostName 198.51.100.11',
+        '  User alice',
+        '',
+        'Host disabled-box',
+        '  HostName 198.51.100.12',
+        '  User alice',
+        '',
+        'Host unapproved-box',
+        '  HostName 198.51.100.13',
+        '  User ops',
+      ].join('\n'),
+      'utf8'
+    );
+
+    fs.writeFileSync(
+      path.join(dataDir, 'remote-hosts.json'),
+      JSON.stringify({
+        version: 1,
+        hosts: [
+          {
+            id: 'alice@198.51.100.11:22',
+            label: 'enabled-box',
+            sshAlias: 'enabled-box',
+            hostName: '198.51.100.11',
+            user: 'alice',
+            port: 22,
+            aliases: ['enabled-box'],
+            enabled: true,
+          },
+          {
+            id: 'alice@198.51.100.12:22',
+            label: 'disabled-box',
+            sshAlias: 'disabled-box',
+            hostName: '198.51.100.12',
+            user: 'alice',
+            port: 22,
+            aliases: ['disabled-box'],
+            enabled: false,
+          },
+        ],
+      }),
+      'utf8'
+    );
+
+    const invokedHosts = [];
+    const server = createCrossThreadsServer({
+      dataDir,
+      localOnly: false,
+      indexOptions: {
+        agyAppDir,
+        agyConfigDir,
+        codexDir,
+        sshConfigPath,
+        homeDir: tmpRoot,
+        syncRemoteHost: async (h) => {
+          invokedHosts.push(`sync:${h.sshAlias}`);
+          return { ok: true, data: { projects: [], threads: [] } };
+        },
+        readRemoteThread: async (h) => {
+          invokedHosts.push(`read:${h.sshAlias}`);
+          throw new Error('should not be called for disabled/available host');
+        },
+        readRemoteLinkedFile: async (h) => {
+          invokedHosts.push(`file:${h.sshAlias}`);
+          throw new Error('should not be called for disabled/available host');
+        },
+        searchRemoteHost: async (h) => {
+          invokedHosts.push(`search:${h.sshAlias}`);
+          throw new Error('SSH timeout (20s)');
+        },
+        deployRemoteHost: async (h) => {
+          invokedHosts.push(`deploy:${h.sshAlias}`);
+          return { ok: true, version: '0.5.4' };
+        },
+        uninstallRemoteHost: async (h) => {
+          invokedHosts.push(`uninstall:${h.sshAlias}`);
+          return { ok: true, removed: ['plugin'] };
+        },
+      },
+    });
+
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: 'sec-test', version: '1.0.0' }, {});
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      // 1. Disabled and merely-discovered (available) hosts MUST be rejected by ALL targeted remote operations
+      for (const blockedHost of ['disabled-box', 'unapproved-box']) {
+        const lt = await client.callTool({ name: 'list_threads', arguments: { host: blockedHost } });
+        assert.equal(lt.isError, true, `list_threads must reject ${blockedHost}`);
+
+        const st = await client.callTool({ name: 'search_threads', arguments: { query: 'test', host: blockedHost } });
+        assert.equal(st.isError, true, `search_threads must reject ${blockedHost}`);
+
+        const rt = await client.callTool({ name: 'read_thread', arguments: { host: blockedHost, source: 'agy', id: 'abc' } });
+        assert.equal(rt.isError, true, `read_thread must reject ${blockedHost}`);
+
+        const rf = await client.callTool({ name: 'read_linked_file', arguments: { host: blockedHost, target: '/home/ops/a.txt' } });
+        assert.equal(rf.isError, true, `read_linked_file must reject ${blockedHost}`);
+
+        await assert.rejects(
+          () => client.readResource({ uri: `thread-file://${encodeURIComponent(blockedHost)}/${encodeURIComponent('/home/ops/a.txt')}` }),
+          /禁用|尚未接入/
+        );
+
+        const ex = await client.callTool({ name: 'export_thread', arguments: { host: blockedHost, source: 'agy', id: 'abc', format: 'markdown' } });
+        assert.equal(ex.isError, true, `export_thread must reject ${blockedHost}`);
+
+        const sy = await client.callTool({ name: 'manage_remote_hosts', arguments: { action: 'sync', host: blockedHost } });
+        assert.equal(sy.isError, true, `manage_remote_hosts(sync) must reject ${blockedHost}`);
+      }
+      assert.deepEqual(invokedHosts, [], 'No SSH operation may execute against disabled or unapproved hosts');
+
+      // Verify unapproved-box was NOT silently promoted into remote-hosts.json
+      const storedReg = JSON.parse(fs.readFileSync(path.join(dataDir, 'remote-hosts.json'), 'utf8'));
+      assert.ok(!storedReg.hosts.some((h) => h.sshAlias === 'unapproved-box'), 'Unapproved host must never be auto-enabled');
+
+      // 2. app_manage_hosts requires explicit confirmed=true for deploy/uninstall/remove AND requires enabled host
+      const unconfirmedDeploy = await client.callTool({
+        name: 'app_manage_hosts',
+        arguments: { action: 'deploy', hostId: 'alice@198.51.100.11:22' },
+      });
+      assert.equal(unconfirmedDeploy.isError, true);
+
+      const unconfirmedUninstall = await client.callTool({
+        name: 'app_manage_hosts',
+        arguments: { action: 'uninstall', hostId: 'alice@198.51.100.11:22' },
+      });
+      assert.equal(unconfirmedUninstall.isError, true);
+
+      const disabledConfirmedDeploy = await client.callTool({
+        name: 'app_manage_hosts',
+        arguments: { action: 'deploy', hostId: 'alice@198.51.100.12:22', confirmed: true },
+      });
+      assert.equal(disabledConfirmedDeploy.isError, true);
+
+      const okDeploy = await client.callTool({
+        name: 'app_manage_hosts',
+        arguments: { action: 'deploy', hostId: 'alice@198.51.100.11:22', confirmed: true },
+      });
+      assert.ok(!okDeploy.isError);
+      assert.ok(invokedHosts.includes('deploy:enabled-box'));
+
+      // 3. search_threads(host="all") MUST surface failed SSH host instead of swallowing into "未找到"
+      const searchRes = await client.callTool({
+        name: 'search_threads',
+        arguments: { query: 'nonexistent-needle', host: 'all' },
+      });
+      assert.ok(!searchRes.isError);
+      assert.equal(searchRes.structuredContent.searchScope.failedHosts.length, 1);
+      assert.equal(searchRes.structuredContent.searchScope.failedHosts[0].hostLabel, 'enabled-box');
+      assert.match(searchRes.content[0].text, /远端主机搜索失败/);
+      assert.match(searchRes.content[0].text, /enabled-box/);
+      assert.match(searchRes.content[0].text, /SSH timeout/);
+      assert.doesNotMatch(searchRes.content[0].text, /未找到包含「nonexistent-needle」的本地或远端对话/);
+
+      // 4. read_thread enforces maxChars=1000 across BOTH content and structuredContent.turns (and omits duplicate formattedCitation)
+      const readRes = await client.callTool({
+        name: 'read_thread',
+        arguments: { source: 'agy', id: 'agy-big', maxChars: 1000 },
+      });
+      assert.ok(!readRes.isError);
+      assert.ok(readRes.content[0].text.length <= 1000, `content exceeded maxChars: ${readRes.content[0].text.length}`);
+      assert.equal(readRes.structuredContent.truncated, true);
+      assert.equal(readRes.structuredContent.turns.length, 1);
+      assert.ok(readRes.structuredContent.turns[0].text.length <= 1000, `structuredContent.turns exceeded maxChars: ${readRes.structuredContent.turns[0].text.length}`);
+      assert.equal(readRes.structuredContent.turns[0].originalCharLength, 50017);
+      assert.equal(readRes.structuredContent.nextTurnIndex, 1);
+      assert.equal(readRes.structuredContent.formattedCitation, undefined);
+
+      // UI app_read_thread still returns full untruncated turns for human viewing
+      const uiReadRes = await client.callTool({
+        name: 'app_read_thread',
+        arguments: { source: 'agy', id: 'agy-big', maxChars: 1000 },
+      });
+      assert.equal(uiReadRes.structuredContent.turns[0].text.length, 50017);
+
+      // 5. app_save_prefs rejects sensitive allowlist dirs (like ~/.ssh or homeDir)
+      const badPref = await client.callTool({
+        name: 'app_save_prefs',
+        arguments: { allowedReadDirs: { local: [path.join(tmpRoot, '.ssh')] } },
+      });
+      assert.equal(badPref.isError, true);
     } finally {
       await client.close();
       await server.close();

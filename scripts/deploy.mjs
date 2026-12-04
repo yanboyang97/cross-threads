@@ -8,6 +8,416 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const defaultRootDir = path.resolve(__dirname, '..');
 
+function parseTomlBasicString(line, startIdx) {
+  let i = startIdx + 1; // skip opening "
+  let out = '';
+  while (i < line.length) {
+    const ch = line[i];
+    if (ch === '\\') {
+      if (i + 1 >= line.length) throw new Error('Unterminated escape in TOML basic string');
+      const next = line[i + 1];
+      switch (next) {
+        case 'b': out += '\b'; i += 2; break;
+        case 't': out += '\t'; i += 2; break;
+        case 'n': out += '\n'; i += 2; break;
+        case 'f': out += '\f'; i += 2; break;
+        case 'r': out += '\r'; i += 2; break;
+        case '"': out += '"'; i += 2; break;
+        case '\\': out += '\\'; i += 2; break;
+        case 'u': {
+          const hex = line.slice(i + 2, i + 6);
+          if (!/^[0-9A-Fa-f]{4}$/.test(hex)) throw new Error('Invalid \\u escape in TOML string');
+          out += String.fromCodePoint(parseInt(hex, 16));
+          i += 6;
+          break;
+        }
+        case 'U': {
+          const hex = line.slice(i + 2, i + 10);
+          if (!/^[0-9A-Fa-f]{8}$/.test(hex)) throw new Error('Invalid \\U escape in TOML string');
+          out += String.fromCodePoint(parseInt(hex, 16));
+          i += 10;
+          break;
+        }
+        default:
+          throw new Error(`Invalid escape \\${next} in TOML basic string`);
+      }
+      continue;
+    }
+    if (ch === '"') {
+      return { value: out, nextIdx: i + 1 };
+    }
+    out += ch;
+    i++;
+  }
+  throw new Error('Unterminated TOML basic string');
+}
+
+function parseTomlLiteralString(line, startIdx) {
+  const endIdx = line.indexOf("'", startIdx + 1);
+  if (endIdx < 0) throw new Error('Unterminated TOML literal string');
+  return { value: line.slice(startIdx + 1, endIdx), nextIdx: endIdx + 1 };
+}
+
+function parseTomlHeaderLine(line) {
+  let i = 0;
+  while (i < line.length && (line[i] === ' ' || line[i] === '\t')) i++;
+  if (i >= line.length || line[i] !== '[') return null;
+
+  const isArrayTable = line[i + 1] === '[';
+  i += isArrayTable ? 2 : 1;
+
+  const segments = [];
+  while (true) {
+    while (i < line.length && (line[i] === ' ' || line[i] === '\t')) i++;
+    if (i >= line.length) throw new Error(`Invalid TOML table header: ${line}`);
+
+    const ch = line[i];
+    if (ch === '"') {
+      const parsed = parseTomlBasicString(line, i);
+      segments.push(parsed.value);
+      i = parsed.nextIdx;
+    } else if (ch === "'") {
+      const parsed = parseTomlLiteralString(line, i);
+      segments.push(parsed.value);
+      i = parsed.nextIdx;
+    } else {
+      const rest = line.slice(i);
+      const m = rest.match(/^[A-Za-z0-9_-]+/);
+      if (!m) throw new Error(`Invalid key in TOML table header: ${line}`);
+      segments.push(m[0]);
+      i += m[0].length;
+    }
+
+    while (i < line.length && (line[i] === ' ' || line[i] === '\t')) i++;
+    if (i < line.length && line[i] === '.') {
+      i++;
+      continue;
+    }
+    break;
+  }
+
+  const closeToken = isArrayTable ? ']]' : ']';
+  if (line.slice(i, i + closeToken.length) !== closeToken) {
+    throw new Error(`Unclosed TOML table header: ${line}`);
+  }
+  i += closeToken.length;
+
+  const trailing = line.slice(i).trim();
+  if (trailing && !trailing.startsWith('#')) {
+    throw new Error(`Unexpected trailing tokens after TOML table header: ${line}`);
+  }
+
+  return { segments, isArrayTable };
+}
+
+function scanTomlLineState(line, state, lineNo) {
+  let i = 0;
+  let sawTopLevelEquals = false;
+
+  while (i < line.length) {
+    if (state.multilineDelim) {
+      const delim = state.multilineDelim;
+      if (delim === '"""' && line[i] === '\\') {
+        i += 2;
+        continue;
+      }
+      if (line.startsWith(delim, i)) {
+        i += 3;
+        // TOML allows 1 or 2 quotes of the same type immediately before the closing delimiter
+        const q = delim[0];
+        let extra = 0;
+        while (extra < 2 && i < line.length && line[i] === q) {
+          i++;
+          extra++;
+        }
+        state.multilineDelim = null;
+        continue;
+      }
+      i++;
+      continue;
+    }
+
+    const ch = line[i];
+    if (ch === '#') {
+      break;
+    }
+    if (ch === '"' && line.startsWith('"""', i)) {
+      state.multilineDelim = '"""';
+      i += 3;
+      continue;
+    }
+    if (ch === "'" && line.startsWith("'''", i)) {
+      state.multilineDelim = "'''";
+      i += 3;
+      continue;
+    }
+    if (ch === '"') {
+      const parsed = parseTomlBasicString(line, i);
+      i = parsed.nextIdx;
+      continue;
+    }
+    if (ch === "'") {
+      const parsed = parseTomlLiteralString(line, i);
+      i = parsed.nextIdx;
+      continue;
+    }
+    if (ch === '[') {
+      state.bracketDepth++;
+    } else if (ch === ']') {
+      state.bracketDepth--;
+      if (state.bracketDepth < 0) {
+        throw new Error(`Unmatched ']' on TOML line ${lineNo}`);
+      }
+    } else if (ch === '{') {
+      state.braceDepth++;
+    } else if (ch === '}') {
+      state.braceDepth--;
+      if (state.braceDepth < 0) {
+        throw new Error(`Unmatched '}' on TOML line ${lineNo}`);
+      }
+    } else if (ch === '=' && state.bracketDepth === 0 && state.braceDepth === 0) {
+      sawTopLevelEquals = true;
+    }
+    i++;
+  }
+
+  return { sawTopLevelEquals };
+}
+
+export function scanTomlStructure(rawContent) {
+  const hasBom = rawContent.startsWith('\uFEFF');
+  const body = hasBom ? rawContent.slice(1) : rawContent;
+  const eol = body.includes('\r\n') ? '\r\n' : '\n';
+  const lines = body.split(/\r?\n/);
+  const state = { multilineDelim: null, bracketDepth: 0, braceDepth: 0 };
+  const tables = [];
+
+  for (let idx = 0; idx < lines.length; idx++) {
+    const line = lines[idx];
+    const lineNo = idx + 1;
+    const atTopLevel = state.multilineDelim === null && state.bracketDepth === 0 && state.braceDepth === 0;
+
+    if (atTopLevel) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) {
+        continue;
+      }
+      if (trimmed.startsWith('[')) {
+        const header = parseTomlHeaderLine(line);
+        tables.push({
+          lineIndex: idx,
+          segments: header.segments,
+          isArrayTable: header.isArrayTable,
+        });
+        continue;
+      }
+      const res = scanTomlLineState(line, state, lineNo);
+      if (!res.sawTopLevelEquals) {
+        throw new Error(`Invalid TOML statement on line ${lineNo}: ${trimmed}`);
+      }
+      continue;
+    }
+
+    scanTomlLineState(line, state, lineNo);
+  }
+
+  if (state.multilineDelim !== null) {
+    throw new Error(`Unterminated TOML multiline string (${state.multilineDelim})`);
+  }
+  if (state.bracketDepth !== 0) {
+    throw new Error('Unterminated TOML array ([)');
+  }
+  if (state.braceDepth !== 0) {
+    throw new Error('Unterminated TOML inline table ({)');
+  }
+
+  return { hasBom, eol, lines, tables };
+}
+
+function tableMatchesTarget(segments, targetSegments, includeSubtables = false) {
+  if (!Array.isArray(segments) || !Array.isArray(targetSegments)) return false;
+  if (includeSubtables) {
+    if (segments.length < targetSegments.length) return false;
+  } else if (segments.length !== targetSegments.length) {
+    return false;
+  }
+  for (let i = 0; i < targetSegments.length; i++) {
+    if (segments[i] !== targetSegments[i]) return false;
+  }
+  return true;
+}
+
+function tableSignature(t) {
+  return `${t.isArrayTable ? '[[' : '['}${t.segments.map((s) => JSON.stringify(s)).join('.')}${t.isArrayTable ? ']]' : ']'}`;
+}
+
+export function hasTomlTable(rawContent, targetSegments, { includeSubtables = false } = {}) {
+  const { tables } = scanTomlStructure(rawContent);
+  return tables.some((t) => tableMatchesTarget(t.segments, targetSegments, includeSubtables));
+}
+
+function computeTableSpanEnd(lines, tables, tableIdx) {
+  const hasNext = tableIdx + 1 < tables.length;
+  let end = hasNext ? tables[tableIdx + 1].lineIndex : lines.length;
+  if (!hasNext) return end;
+
+  // Preserve leading comment lines immediately attached to the next table when separated by a blank line
+  let cursor = end - 1;
+  while (cursor > tables[tableIdx].lineIndex && lines[cursor].trim().startsWith('#')) {
+    cursor--;
+  }
+  if (cursor < end - 1 && lines[cursor].trim() === '') {
+    end = cursor + 1;
+  }
+  return end;
+}
+
+function finalizeTomlLines(lines, { hasBom, eol }) {
+  // Trim trailing empty lines and collapse excessive blank lines (>2) left around splices
+  const trimmed = [...lines];
+  while (trimmed.length > 0 && trimmed[trimmed.length - 1].trim() === '') {
+    trimmed.pop();
+  }
+  while (trimmed.length > 0 && trimmed[0].trim() === '') {
+    trimmed.shift();
+  }
+  const text = trimmed.length ? trimmed.join(eol) + eol : '';
+  return (hasBom ? '\uFEFF' : '') + text;
+}
+
+export function removeTomlTableBlock(rawContent, targetSegments, { includeSubtables = true } = {}) {
+  const before = scanTomlStructure(rawContent);
+  const matchedIndices = [];
+  for (let i = 0; i < before.tables.length; i++) {
+    if (tableMatchesTarget(before.tables[i].segments, targetSegments, includeSubtables)) {
+      matchedIndices.push(i);
+    }
+  }
+  if (matchedIndices.length === 0) {
+    return { changed: false, content: rawContent, removedTables: 0 };
+  }
+
+  const removeSet = new Set();
+  for (const idx of matchedIndices) {
+    const start = before.tables[idx].lineIndex;
+    const end = computeTableSpanEnd(before.lines, before.tables, idx);
+    for (let ln = start; ln < end; ln++) {
+      removeSet.add(ln);
+    }
+    // Remove one redundant blank line immediately preceding the removed header
+    if (start > 0 && before.lines[start - 1].trim() === '') {
+      removeSet.add(start - 1);
+    }
+  }
+
+  const keptLines = before.lines.filter((_, idx) => !removeSet.has(idx));
+  const updated = finalizeTomlLines(keptLines, before);
+
+  // Validate post-edit TOML syntax and ensure zero non-target tables were lost or altered
+  const after = scanTomlStructure(updated);
+  const expectedNonTarget = before.tables
+    .filter((t) => !tableMatchesTarget(t.segments, targetSegments, includeSubtables))
+    .map(tableSignature);
+  const actualNonTarget = after.tables
+    .filter((t) => !tableMatchesTarget(t.segments, targetSegments, includeSubtables))
+    .map(tableSignature);
+
+  if (
+    expectedNonTarget.length !== actualNonTarget.length ||
+    expectedNonTarget.some((sig, idx) => sig !== actualNonTarget[idx])
+  ) {
+    throw new Error('TOML safety check failed: non-target tables changed during removal; aborting write');
+  }
+
+  return { changed: true, content: updated, removedTables: matchedIndices.length };
+}
+
+export function upsertTomlTableBlock(rawContent, targetSegments, blockText) {
+  const before = scanTomlStructure(rawContent);
+  const blockLines = String(blockText || '').trim().split(/\r?\n/);
+  // Validate replacement block by itself first
+  scanTomlStructure(blockLines.join('\n') + '\n');
+
+  const exactIndices = [];
+  for (let i = 0; i < before.tables.length; i++) {
+    if (tableMatchesTarget(before.tables[i].segments, targetSegments, false)) {
+      exactIndices.push(i);
+    }
+  }
+
+  let nextLines;
+  if (exactIndices.length === 0) {
+    const base = [...before.lines];
+    while (base.length > 0 && base[base.length - 1].trim() === '') base.pop();
+    nextLines = base.length > 0 ? [...base, '', ...blockLines] : [...blockLines];
+  } else {
+    const firstIdx = exactIndices[0];
+    const removeSet = new Set();
+    const firstStart = before.tables[firstIdx].lineIndex;
+    for (const idx of exactIndices) {
+      const start = before.tables[idx].lineIndex;
+      const end = computeTableSpanEnd(before.lines, before.tables, idx);
+      for (let ln = start; ln < end; ln++) removeSet.add(ln);
+    }
+    nextLines = [];
+    for (let ln = 0; ln < before.lines.length; ln++) {
+      if (ln === firstStart) {
+        if (nextLines.length > 0 && nextLines[nextLines.length - 1].trim() !== '') {
+          nextLines.push('');
+        }
+        nextLines.push(...blockLines, '');
+      }
+      if (!removeSet.has(ln)) {
+        nextLines.push(before.lines[ln]);
+      }
+    }
+  }
+
+  const updated = finalizeTomlLines(nextLines, before);
+  const after = scanTomlStructure(updated);
+  const expectedNonTarget = before.tables
+    .filter((t) => !tableMatchesTarget(t.segments, targetSegments, false))
+    .map(tableSignature);
+  const actualNonTarget = after.tables
+    .filter((t) => !tableMatchesTarget(t.segments, targetSegments, false))
+    .map(tableSignature);
+
+  if (
+    expectedNonTarget.length !== actualNonTarget.length ||
+    expectedNonTarget.some((sig, idx) => sig !== actualNonTarget[idx])
+  ) {
+    throw new Error('TOML safety check failed: non-target tables changed during upsert; aborting write');
+  }
+
+  return { changed: updated !== rawContent, content: updated };
+}
+
+export function atomicWriteTextFile(filePath, content) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  let mode;
+  try {
+    mode = fs.statSync(filePath).mode & 0o777;
+  } catch {
+    mode = undefined;
+  }
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(filePath)}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`
+  );
+  try {
+    fs.writeFileSync(tmpPath, content, { encoding: 'utf8', ...(mode !== undefined ? { mode } : {}) });
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
+}
+
 function resolveDeployPaths(options = {}) {
   const rootDir = options.rootDir || defaultRootDir;
   const home = options.homeDir || os.homedir();
@@ -132,29 +542,27 @@ export function deployCodexConfig(options = {}) {
   }
 
   const existing = fs.readFileSync(codexConfigPath, 'utf8');
-  if (/^\s*\[mcp_servers\.cross_threads\]/m.test(existing)) {
+  if (hasTomlTable(existing, ['mcp_servers', 'cross_threads'])) {
     console.log('[OK] [mcp_servers.cross_threads] already configured in:', codexConfigPath);
     return;
   }
 
   const backupPath = `${codexConfigPath}.bak.cross-threads`;
   if (!fs.existsSync(backupPath)) {
-    fs.writeFileSync(backupPath, existing, 'utf8');
+    atomicWriteTextFile(backupPath, existing);
     console.log('[OK] Backed up Codex config to:', backupPath);
   }
 
   const nodeExe = process.execPath;
   const block = [
-    '',
     '[mcp_servers.cross_threads]',
     `command = ${JSON.stringify(nodeExe)}`,
     `args = [${JSON.stringify(serverScript)}]`,
     'startup_timeout_sec = 30',
-    '',
   ].join('\n');
 
-  const sep = existing.endsWith('\n') ? '' : '\n';
-  fs.writeFileSync(codexConfigPath, existing + sep + block, 'utf8');
+  const { content: nextConfig } = upsertTomlTableBlock(existing, ['mcp_servers', 'cross_threads'], block);
+  atomicWriteTextFile(codexConfigPath, nextConfig);
   console.log('[OK] Appended [mcp_servers.cross_threads] to:', codexConfigPath);
 }
 
@@ -170,9 +578,9 @@ export function uninstallLocal(options = {}) {
   }
   if (fs.existsSync(codexConfigPath)) {
     const existing = fs.readFileSync(codexConfigPath, 'utf8');
-    const updated = existing.replace(/\r?\n?\[mcp_servers\.cross_threads\][\s\S]*?(?=\r?\n\[|$)/, '');
-    if (updated !== existing) {
-      fs.writeFileSync(codexConfigPath, updated.trimEnd() + '\n', 'utf8');
+    const res = removeTomlTableBlock(existing, ['mcp_servers', 'cross_threads'], { includeSubtables: true });
+    if (res.changed) {
+      atomicWriteTextFile(codexConfigPath, res.content);
       console.log('[OK] Removed [mcp_servers.cross_threads] from:', codexConfigPath);
     }
   }

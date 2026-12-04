@@ -72,7 +72,8 @@ jobs:
           - **Extensible SSH Remote Hosts (Scheme A + B)**:
             - **Scheme A**: Auto-discovers and deduplicates physical SSH hosts from \`~/.ssh/config\`, Antigravity, and Codex; syncs and reads remote conversations via a zero-dependency Python 3.6+ stdlib read-only agent with local caching.
             - **Scheme B**: 1-click remote plugin deployment (\`--local-only\`) to any Linux SSH host (compatible with Node 22.5+ \`node:sqlite\` and Node 18/20 via transparent Python \`sqlite3\` fallback).
-          - **Security Hardened**: Strictly read-only SQLite access (\`?mode=ro\`), private-key/credential file blocking in \`read_linked_file\`, SSH argument-injection validation (\`--\`), \`BatchMode=yes\`, \`ClearAllForwardings=yes\`, and zero telemetry.
+          - **Security Hardened**: Strictly read-only SQLite access (\`?mode=ro\`), canonical realpath symlink verification & per-host directory allowlists for \`read_linked_file\` / \`thread-file://\`, expanded private-key/credential blocking, enabled-host enforcement across all remote reads, UI-confirmed remote deploy/uninstall, atomic structural TOML updates for Codex \`config.toml\`, SSH argument-injection validation (\`--\`), \`BatchMode=yes\`, \`ClearAllForwardings=yes\`, and zero telemetry.
+          - **Reliable Deep Search & Bounded Thread Reads**: Searches 100% of titles/previews/summaries with paged body scanning (\`scanOffset\` / \`scanLimit\`), surfaces scanned coverage and failed SSH hosts transparently, and enforces unified \`maxChars\` budgeting + \`startTurnIndex\` pagination across both \`read_thread\` text and \`structuredContent.turns\`.
 
           ### Quick Install (Prebuilt Archive / 免编译一键安装)
           1. Download \`cross-threads-${TAG}.zip\` (Windows) or \`cross-threads-${TAG}.tar.gz\` (macOS / Linux) below.

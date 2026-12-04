@@ -335,11 +335,17 @@ export function readUnifiedThread(params = {}, options = {}) {
   const allTurns = transcript.turns || [];
   const mode = params.mode || 'full'; // 'digest' | 'recent' | 'full'
   const maxChars = Math.min(Math.max(Number(params.maxChars) || 32000, 1000), 120000);
+  const startTurnIndex =
+    params.startTurnIndex !== undefined && params.startTurnIndex !== null && params.startTurnIndex !== ''
+      ? Math.max(0, Number(params.startTurnIndex) || 0)
+      : null;
 
   let selectedTurns = allTurns;
   if (hasExplicitTurnIndices) {
     const set = new Set(params.turnIndices.map((n) => Number(n)));
     selectedTurns = allTurns.filter((t) => set.has(t.index));
+  } else if (startTurnIndex !== null) {
+    selectedTurns = allTurns.filter((t) => t.index >= startTurnIndex);
   } else if (mode === 'recent') {
     selectedTurns = allTurns.slice(-10);
   } else if (mode === 'digest') {
@@ -363,53 +369,96 @@ export function readUnifiedThread(params = {}, options = {}) {
     createdAt: 0,
   };
 
-  const links = extractThreadLinks(selectedTurns, threadMeta);
-  const formattedCitation = formatThreadCitation(threadMeta, selectedTurns, {
+  const applyBudgetToTurns = params.applyBudgetToTurns === true;
+  const budgeted = budgetThreadTurnsAndCitation(threadMeta, selectedTurns, {
     mode,
     maxChars,
     totalTurns: allTurns.length,
-    links,
+    applyBudgetToTurns,
   });
 
   return {
     thread: threadMeta,
     totalTurns: allTurns.length,
-    turns: selectedTurns,
+    turns: applyBudgetToTurns ? budgeted.turns : selectedTurns,
+    returnedTurns: applyBudgetToTurns ? budgeted.turns.length : selectedTurns.length,
+    truncated: budgeted.truncated,
+    maxChars,
+    nextTurnIndex: budgeted.nextTurnIndex,
     filePath: transcript.filePath || '',
-    links,
-    formattedCitation,
+    links: budgeted.links,
+    formattedCitation: budgeted.formattedCitation,
   };
 }
 
-export function formatThreadCitation(thread, turns, options = {}) {
+function trimLinesToBudget(text, maxLen) {
+  if (!text || maxLen <= 0) return '';
+  if (text.length <= maxLen) return text;
+  const lines = text.split('\n');
+  const out = [];
+  let used = 0;
+  for (const ln of lines) {
+    const add = (out.length ? 1 : 0) + ln.length;
+    if (used + add > maxLen) break;
+    out.push(ln);
+    used += add;
+  }
+  return out.join('\n').trim();
+}
+
+function capExtractedLinks(links) {
+  if (!links) return { files: [], threads: [], urls: [] };
+  return {
+    files: (links.files || []).slice(0, 30),
+    threads: (links.threads || []).slice(0, 20),
+    urls: (links.urls || []).slice(0, 20),
+  };
+}
+
+export function budgetThreadTurnsAndCitation(thread, selectedTurns, options = {}) {
   const sourceLabel = thread.source === 'agy' ? 'Antigravity (AGY)' : 'Codex Desktop';
   const hostSuffix = thread.hostId && thread.hostId !== 'local' ? ` @ ${thread.hostLabel}` : '';
-  const maxChars = options.maxChars || 16000;
+  const maxChars = Math.min(Math.max(Number(options.maxChars) || 16000, 200), 120000);
   const dateStr = thread.updatedAt ? new Date(thread.updatedAt).toLocaleString('zh-CN', { hour12: false }) : '未知时间';
 
-  const links = options.links || extractThreadLinks(turns, thread);
-  const linksSection = formatThreadLinksSection(links, thread);
-  const footerReserve = linksSection ? Math.min(linksSection.length + 20, Math.floor(maxChars * 0.35)) : 0;
-  const bodyBudget = Math.max(800, maxChars - footerReserve);
-
+  const safeTitle = String(thread.title || '').slice(0, 160);
+  const safeProjPath = thread.projectPath ? String(thread.projectPath).slice(0, 140) : '';
   const headerLines = [
     `[跨工具对话引用 | ${sourceLabel}${hostSuffix}]`,
-    `标题: ${thread.title}`,
-    `项目: ${thread.projectName}${thread.projectPath ? ` (${thread.projectPath})` : ''}`,
+    `标题: ${safeTitle}`,
+    `项目: ${thread.projectName}${safeProjPath ? ` (${safeProjPath})` : ''}`,
     `会话ID: ${thread.uid || `${thread.source}:${thread.id}`}`,
     `更新时间: ${dateStr}`,
   ];
-  if (options.totalTurns && turns.length < options.totalTurns) {
-    headerLines.push(`摘选范围: 共 ${options.totalTurns} 条消息，当前引用 ${turns.length} 条`);
+  if (options.totalTurns && selectedTurns.length < options.totalTurns) {
+    headerLines.push(`摘选范围: 共 ${options.totalTurns} 条消息，当前范围 ${selectedTurns.length} 条`);
   }
-  if (thread.memorySummary && turns.length === 0) {
-    headerLines.push('', '--- 摘要 ---', thread.memorySummary);
+  if (thread.memorySummary && selectedTurns.length === 0) {
+    const sumBudget = Math.max(120, maxChars - headerLines.join('\n').length - 40);
+    headerLines.push('', '--- 摘要 ---', String(thread.memorySummary).slice(0, sumBudget));
   }
 
-  const parts = [headerLines.join('\n'), ''];
-  let used = parts[0].length;
+  let headerText = headerLines.join('\n');
+  if (headerText.length > Math.floor(maxChars * 0.45)) {
+    headerText = trimLinesToBudget(headerText, Math.floor(maxChars * 0.45)) || headerText.slice(0, Math.floor(maxChars * 0.45));
+  }
 
-  for (const t of turns) {
+  const rawLinks = options.links || extractThreadLinks(selectedTurns, thread);
+  const rawLinksSection = formatThreadLinksSection(rawLinks, thread);
+  const footerReserve = rawLinksSection
+    ? Math.min(rawLinksSection.length + 2, Math.floor(maxChars * 0.25))
+    : 0;
+  const bodyBudget = Math.max(160, maxChars - headerText.length - footerReserve - 20);
+
+  const parts = [headerText, ''];
+  const budgetedTurns = [];
+  let usedBody = 0;
+  let usedTurnText = 0;
+  let truncated = false;
+  let nextTurnIndex = null;
+
+  for (let i = 0; i < selectedTurns.length; i++) {
+    const t = selectedTurns[i];
     const roleLabel =
       t.role === 'user'
         ? `### [Turn #${t.index + 1}] 用户`
@@ -420,26 +469,95 @@ export function formatThreadCitation(thread, turns, options = {}) {
         : '';
 
     const blockHeader = `${roleLabel}${toolNote}\n`;
-    const remaining = bodyBudget - used - blockHeader.length - 60;
-    if (remaining <= 120) {
-      parts.push(`\n...(已达到 ${maxChars} 字符引用上限，可按需使用 read_thread 指定 turnIndices 读取更多轮次)`);
+    const hasMoreAfter = i + 1 < selectedTurns.length;
+    const pageHint = `\n...(已达到 ${maxChars} 字符引用上限，可传入 startTurnIndex=${t.index} 或 turnIndices 读取后续轮次)`;
+    const remainingForTurn = bodyBudget - usedBody - blockHeader.length - (hasMoreAfter ? 72 : 12);
+
+    if (budgetedTurns.length > 0 && remainingForTurn < 80) {
+      truncated = true;
+      nextTurnIndex = t.index;
+      if (usedBody + pageHint.length <= bodyBudget + 40) {
+        parts.push(pageHint);
+      }
       break;
     }
 
-    let body = t.text || '';
-    if (body.length > remaining) {
-      body = body.slice(0, remaining) + '\n...(单条内容已截断)';
+    const rawText = String(t.text || '');
+    const maxTurnText = Math.max(
+      40,
+      Math.min(
+        Math.max(40, bodyBudget - usedBody - blockHeader.length - 20),
+        Math.max(40, maxChars - usedTurnText)
+      )
+    );
+
+    if (rawText.length > maxTurnText) {
+      const suffix = '\n...(单条内容已截断)';
+      const cutLen = Math.max(16, maxTurnText - suffix.length);
+      const trimmedText = rawText.slice(0, cutLen) + suffix;
+      budgetedTurns.push({
+        ...t,
+        text: trimmedText,
+        truncated: true,
+        originalCharLength: rawText.length,
+      });
+      const block = `${blockHeader}${trimmedText}\n`;
+      parts.push(block);
+      usedBody += block.length;
+      usedTurnText += trimmedText.length;
+      truncated = true;
+      if (hasMoreAfter) {
+        nextTurnIndex = selectedTurns[i + 1].index;
+        const contHint = `\n...(已达到 ${maxChars} 字符引用上限，可传入 startTurnIndex=${nextTurnIndex} 读取后续轮次)`;
+        if (headerText.length + usedBody + contHint.length + footerReserve <= maxChars) {
+          parts.push(contHint);
+        }
+        break;
+      }
+    } else {
+      budgetedTurns.push({ ...t });
+      const block = `${blockHeader}${rawText}\n`;
+      parts.push(block);
+      usedBody += block.length;
+      usedTurnText += rawText.length;
     }
-    const block = `${blockHeader}${body}\n`;
-    parts.push(block);
-    used += block.length;
   }
 
-  if (linksSection) {
-    parts.push('', linksSection);
+  const effectiveLinks = options.applyBudgetToTurns
+    ? capExtractedLinks(extractThreadLinks(budgetedTurns, thread))
+    : rawLinks;
+  const effectiveLinksSection = options.applyBudgetToTurns
+    ? formatThreadLinksSection(effectiveLinks, thread)
+    : rawLinksSection;
+
+  let formattedCitation = parts.join('\n').trim();
+  if (effectiveLinksSection) {
+    const availForLinks = maxChars - formattedCitation.length - 2;
+    if (availForLinks >= 60) {
+      const clippedLinks = trimLinesToBudget(effectiveLinksSection, availForLinks);
+      if (clippedLinks) {
+        formattedCitation = `${formattedCitation}\n\n${clippedLinks}`.trim();
+      }
+    }
   }
 
-  return parts.join('\n').trim();
+  if (formattedCitation.length > maxChars) {
+    const ell = '\n…';
+    formattedCitation = formattedCitation.slice(0, Math.max(0, maxChars - ell.length)).trimEnd() + ell;
+    truncated = true;
+  }
+
+  return {
+    turns: budgetedTurns,
+    links: effectiveLinks,
+    formattedCitation,
+    truncated,
+    nextTurnIndex,
+  };
+}
+
+export function formatThreadCitation(thread, turns, options = {}) {
+  return budgetThreadTurnsAndCitation(thread, turns, { ...options, applyBudgetToTurns: false }).formattedCitation;
 }
 
 export function searchUnifiedThreads(params = {}, options = {}) {
@@ -449,40 +567,62 @@ export function searchUnifiedThreads(params = {}, options = {}) {
   }
   const qLower = query.toLowerCase();
   const limit = Math.min(Math.max(Number(params.limit) || 20, 1), 60);
-  const scanContentLimit = Math.min(Math.max(Number(params.scanLimit) || 35, 5), 80);
+  const scanOffset = Math.max(0, Number(params.scanOffset) || 0);
+  const scanContentLimit = Math.min(Math.max(Number(params.scanLimit) || 50, 5), 200);
+  const source = params.source === 'agy' || params.source === 'codex' ? params.source : 'all';
 
-  const base = listUnifiedThreads(
-    {
-      project: params.project,
-      source: params.source,
-      includeArchived: params.includeArchived,
-      includeSubagents: params.includeSubagents,
-      limit: 200,
-    },
-    options
-  );
+  // Build full index WITHOUT artificial 200-thread truncation so title/preview/summary search covers 100% of threads
+  const index = buildUnifiedIndex({
+    ...options,
+    source,
+    includeArchived: Boolean(params.includeArchived),
+    includeSubagents: Boolean(params.includeSubagents),
+  });
+
+  const resolvedProjectKey = params.project ? matchProjectKey(index.projects, params.project) : '';
+  let candidates = index.threads;
+  if (params.project && params.project !== 'all' && params.project !== '*') {
+    if (resolvedProjectKey) {
+      candidates = candidates.filter((t) => t.projectKey === resolvedProjectKey);
+    } else {
+      const qProj = String(params.project).toLowerCase();
+      candidates = candidates.filter(
+        (t) => t.projectName.toLowerCase().includes(qProj) || t.projectPath.toLowerCase().includes(qProj)
+      );
+    }
+  }
+  if (source !== 'all') {
+    candidates = candidates.filter((t) => t.source === source);
+  }
 
   const matches = [];
-  const seen = new Set();
+  const metaSeen = new Set();
 
-  // Pass 1: metadata / title / preview / memorySummary matches
-  for (const t of base.threads) {
-    const haystack = `${t.title}\n${t.preview}\n${t.memorySummary || ''}`.toLowerCase();
+  // Pass 1: full metadata / title / preview / memorySummary / id scan (100% of candidates)
+  for (const t of candidates) {
+    const haystack = `${t.title}\n${t.preview}\n${t.memorySummary || ''}\n${t.id}`.toLowerCase();
     if (haystack.includes(qLower)) {
-      seen.add(t.uid);
-      matches.push({
-        ...t,
-        matchType: 'metadata',
-        snippet: t.preview || t.title,
-      });
+      metaSeen.add(t.uid);
+      if (scanOffset === 0) {
+        matches.push({
+          ...t,
+          matchType: 'metadata',
+          snippet: t.preview || t.title,
+        });
+      }
     }
   }
 
-  // Pass 2: content scan across top recent candidate threads
+  // Pass 2: paged content scan across non-metadata-matched candidates
+  const bodyCandidates = candidates.filter((t) => !metaSeen.has(t.uid));
+  const windowCandidates = bodyCandidates.slice(scanOffset, scanOffset + scanContentLimit);
   let scanned = 0;
-  for (const t of base.threads) {
-    if (matches.length >= limit || scanned >= scanContentLimit) break;
-    if (seen.has(t.uid)) continue;
+  let stoppedEarlyByLimit = false;
+  for (const t of windowCandidates) {
+    if (matches.length >= limit) {
+      stoppedEarlyByLimit = true;
+      break;
+    }
     scanned++;
     try {
       const tr =
@@ -495,7 +635,6 @@ export function searchUnifiedThreads(params = {}, options = {}) {
           const start = Math.max(0, idx - 60);
           const end = Math.min(turn.text.length, idx + query.length + 120);
           const snippet = (start > 0 ? '…' : '') + turn.text.slice(start, end).replace(/\s+/g, ' ') + (end < turn.text.length ? '…' : '');
-          seen.add(t.uid);
           matches.push({
             ...t,
             matchType: 'content',
@@ -510,12 +649,27 @@ export function searchUnifiedThreads(params = {}, options = {}) {
     }
   }
 
+  const contentScannedThrough = Math.min(scanOffset + scanned, bodyCandidates.length);
+  const hasMoreContent = contentScannedThrough < bodyCandidates.length;
+
   return {
-    projects: base.projects,
-    activeProjectKey: base.activeProjectKey,
+    projects: index.projects,
+    activeProjectKey: resolvedProjectKey,
     threads: matches.slice(0, limit),
     totalMatching: matches.length,
     scannedContentCount: scanned,
-    stats: base.stats,
+    coverage: {
+      totalCandidates: candidates.length,
+      metadataScanned: candidates.length,
+      metadataMatches: metaSeen.size,
+      contentEligible: bodyCandidates.length,
+      contentScanOffset: scanOffset,
+      contentScanned: scanned,
+      contentScannedThrough,
+      hasMoreContent,
+      nextScanOffset: hasMoreContent ? contentScannedThrough : null,
+      stoppedEarlyByLimit,
+    },
+    stats: index.stats,
   };
 }

@@ -29,7 +29,7 @@ When switching between **Antigravity 2.0** and **Codex Desktop** on the same cod
   - Automatic stale-server version detection banner & **1-click MCP Reload (⚡)** button to hot-reload Antigravity MCP servers (especially helpful for persistent Remote-SSH hubs after updating remote plugins).
 - **Extensible SSH Remote Hosts (Scheme A + Scheme B)**:
   - **Scheme A (Local Unified Aggregation)**: Automatically discovers SSH hosts from `~/.ssh/config`, Antigravity, and Codex; deduplicates aliases pointing to the same physical machine (`user@host:port`); syncs remote indexes via a zero-dependency Python 3.6+ stdlib read-only agent piped over SSH; caches metadata locally for instant startup.
-  - **Scheme B (1-Click Remote Native Deployment)**: Deploy the self-contained plugin to any Linux SSH host's `~/.gemini/config/plugins/cross-threads/` and `~/.codex/config.toml` directly from the **🌐 SSH Host Manager** drawer (or via `manage_remote_hosts`). Remote instances run with `--local-only` to prevent SSH recursion and support both Node 22.5+ (`node:sqlite`) and Node 18/20 (transparent Python `sqlite3` fallback).
+  - **Scheme B (Confirmed Remote Native Deployment)**: Deploy or uninstall the self-contained plugin on any enabled Linux SSH host (`~/.gemini/config/plugins/cross-threads/` and `~/.codex/config.toml`) directly from the **🌐 SSH Host Manager** drawer with explicit confirmation and atomic structural TOML editing. Remote instances run with `--local-only` to prevent SSH recursion and support both Node 22.5+ (`node:sqlite`) and Node 18/20 (transparent Python `sqlite3` fallback).
 
 ---
 
@@ -107,11 +107,11 @@ Click the **🌐** button in the top-right corner of the Cross Threads sidebar t
 | `open_threads_panel` | App + Model | Opens the unified Antigravity + Codex sidebar (`ui://cross-threads/app.html`). |
 | `list_projects` | Model | Lists unified projects across local and enabled SSH remote hosts. |
 | `list_threads` | Model | Lists conversations filtered by `host`, `project`, `source`, or `query`. |
-| `search_threads` | Model | Searches titles, summaries, and full transcripts across local and SSH remote hosts. |
-| `read_thread` | Model | Reads clean user/assistant turns, extracted link indexes, and formatted citations (supports `conversation://` & `ssh:...`). |
-| `read_linked_file` | Model | Strictly read-only follower for local & SSH remote files, directories, images, and PDFs referenced in conversations. |
-| `export_thread` | Model | Exports any local or SSH remote conversation (or selected turns) to Markdown (`.md`), offline HTML (`.html`), or A4 PDF (`.pdf`). |
-| `manage_remote_hosts` | Model *(local only)* | Lists, adds, removes, syncs, deploys, or uninstalls SSH remote hosts. |
+| `search_threads` | Model | Searches 100% of titles/summaries plus paged message contents across local and enabled SSH remote hosts, reporting actual scan coverage, failed hosts, and `nextScanOffset`. |
+| `read_thread` | Model | Reads clean user/assistant turns, extracted link indexes, and formatted citations with unified `maxChars` budgeting and `startTurnIndex` / `turnIndices` pagination. |
+| `read_linked_file` | Model | Strictly read-only follower for local & enabled SSH remote files, directories, images, and PDFs within per-host allowed roots, with realpath symlink & credential protection. |
+| `export_thread` | Model | Exports any local or enabled SSH remote conversation (or selected turns) to Markdown (`.md`), offline HTML (`.html`), or A4 PDF (`.pdf`). |
+| `manage_remote_hosts` | Model *(local only)* | Lists configured/discovered SSH hosts or syncs an already-enabled host (host onboarding, removal, deploy, and uninstall require confirmation in the 🌐 sidebar UI). |
 
 ---
 

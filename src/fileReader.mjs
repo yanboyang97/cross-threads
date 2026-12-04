@@ -1,5 +1,6 @@
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   classifyLinkTarget,
@@ -11,6 +12,7 @@ import {
   normalizeLinkFsPath,
   resolveRelativeLinkPath,
 } from './links.mjs';
+import { isPathInside, pathKey } from './paths.mjs';
 
 const IMAGE_MIME_BY_EXT = {
   '.png': 'image/png',
@@ -55,23 +57,67 @@ const BLOCKED_BASENAMES = new Set([
   'id_ecdsa',
   'id_ed25519',
   'id_xmss',
+  'id_ed25519_sk',
+  'id_ecdsa_sk',
   '.netrc',
   '_netrc',
   '.git-credentials',
   '.npmrc',
+  '.yarnrc.yml',
   '.pypirc',
+  '.pgpass',
+  '.my.cnf',
   'shadow',
   'gshadow',
   'master.passwd',
   'authorized_keys',
   'credentials.json',
+  'application_default_credentials.json',
+  'auth.json',
+  'cookies.sqlite',
+  'login data',
+  '.bash_history',
+  '.zsh_history',
+  '.python_history',
+  '.node_repl_history',
+  'consolehost_history.txt',
   '.env',
   '.env.local',
   '.env.production',
   '.env.development',
 ]);
 
-const BLOCKED_EXTS = new Set(['.pem', '.p12', '.pfx', '.jks', '.kdbx', '.ppk']);
+const SAFE_ENV_BASENAMES = new Set([
+  '.env.example',
+  '.env.sample',
+  '.env.template',
+  '.env.dist',
+  '.env.schema',
+]);
+
+const BLOCKED_EXTS = new Set([
+  '.pem',
+  '.key',
+  '.p12',
+  '.pfx',
+  '.jks',
+  '.keystore',
+  '.kdbx',
+  '.ppk',
+  '.ovpn',
+  '.pkcs12',
+]);
+
+const SENSITIVE_ROOT_SEGMENTS = new Set([
+  '.ssh',
+  '.aws',
+  '.gnupg',
+  '.kube',
+  '.docker',
+  '.azure',
+  '.codex',
+  '.git',
+]);
 
 const MAX_TEXT_SCAN_BYTES = 8 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
@@ -118,6 +164,16 @@ function detectPythonCmd() {
   return '';
 }
 
+function expandLeadingTilde(rawPath, homeDir = '') {
+  const s = String(rawPath || '').trim();
+  const home = homeDir || os.homedir();
+  if (s === '~') return home;
+  if (s.startsWith('~/') || s.startsWith('~\\')) {
+    return path.join(home, s.slice(2));
+  }
+  return s;
+}
+
 /**
  * Guard against accidentally exposing private keys, credentials, or device files.
  */
@@ -128,22 +184,117 @@ export function assertSafeReadablePath(fsPath) {
   }
   const slashNorm = norm.replace(/\\/g, '/');
   const lower = slashNorm.toLowerCase();
-  const base = getPathBasename(norm).toLowerCase();
-  const ext = getPathExtension(norm).toLowerCase();
+  const rawBase = getPathBasename(norm).toLowerCase();
+  // Strip trailing dots/spaces (Windows filename normalization quirk, e.g. `.env.`)
+  const base = rawBase.replace(/[. ]+$/, '') || rawBase;
+  const ext = getPathExtension(base).toLowerCase();
 
   if (BLOCKED_BASENAMES.has(base) || BLOCKED_EXTS.has(ext)) {
     throw new Error(`出于安全策略，只读链接访问已屏蔽私钥与凭据类文件: ${base}`);
   }
-  if (/\/\.ssh\/(?!config$|known_hosts$|[^/]+\.pub$)[^/]+$/i.test(lower)) {
-    throw new Error(`出于安全策略，禁止通过链接工具读取 ~/.ssh 私钥文件: ${base}`);
+  if ((base === '.env' || base.startsWith('.env.')) && !SAFE_ENV_BASENAMES.has(base)) {
+    throw new Error(`出于安全策略，只读链接访问已屏蔽环境变量凭据文件: ${base}`);
   }
-  if (/\/\.aws\/credentials$/i.test(lower) || /\/\.gnupg\//i.test(lower)) {
+  if (/\/\.ssh(?:\/|$)/i.test(lower) && !/\/\.ssh\/[^/]+\.pub$/i.test(lower)) {
+    throw new Error(`出于安全策略，禁止通过链接工具读取 ~/.ssh 目录或私钥配置: ${base || '.ssh'}`);
+  }
+  if (
+    /\/\.aws(?:\/|$)/i.test(lower) ||
+    /\/\.gnupg(?:\/|$)/i.test(lower) ||
+    /\/\.kube(?:\/|$)/i.test(lower) ||
+    /\/\.azure(?:\/|$)/i.test(lower) ||
+    /\/\.config\/gcloud(?:\/|$)/i.test(lower) ||
+    /\/\.config\/gh\/hosts\.yml$/i.test(lower) ||
+    /\/\.docker\/config\.json$/i.test(lower) ||
+    /\/\.codex\/auth\.json$/i.test(lower) ||
+    /\/\.gemini\/(?:oauth_creds|google_accounts|[^/]*credentials[^/]*|[^/]*token[^/]*)\.json$/i.test(lower) ||
+    /\/appdata\/local\/(?:google\/chrome|microsoft\/edge|brave-browser)\/user data(?:\/|$)/i.test(lower)
+  ) {
     throw new Error(`出于安全策略，禁止通过链接工具读取凭据目录文件: ${base}`);
   }
-  if (/^\/dev\//i.test(lower) || /^\/proc\/[^/]+\/environ$/i.test(lower)) {
-    throw new Error(`出于安全策略，禁止读取系统特殊设备文件: ${norm}`);
+  if (/^\/dev(?:\/|$)/i.test(lower) || /^\/proc\/[^/]+\/(?:environ|cmdline|mem|maps|fd(?:\/|$))/i.test(lower)) {
+    throw new Error(`出于安全策略，禁止读取系统特殊设备或进程敏感文件: ${norm}`);
   }
   return norm;
+}
+
+/**
+ * Validate whether a directory path is safe to include as an allowed read root
+ * (rejects filesystem roots, home directory itself/ancestors, and sensitive system/credential dirs).
+ */
+export function isSafeAllowedReadRoot(dirPath, { homeDir = '', allowGeminiBrain = true } = {}) {
+  const expanded = expandLeadingTilde(dirPath, homeDir);
+  const norm = normalizeLinkFsPath(expanded);
+  if (!norm) return false;
+  const slash = norm.replace(/\\/g, '/').replace(/\/+$/, '') || '/';
+  const lower = slash.toLowerCase();
+
+  // Reject filesystem / drive roots
+  if (lower === '/' || /^[a-z]:$/i.test(lower)) return false;
+
+  // Reject OS system directories
+  if (
+    /^\/(?:etc|dev|proc|sys|boot|root)(?:\/|$)/.test(lower) ||
+    /^[a-z]:\/windows(?:\/|$)/.test(lower)
+  ) {
+    return false;
+  }
+
+  // Reject home directory itself or any ancestor of home directory (e.g. /home, C:\Users)
+  const homeNorm = normalizeLinkFsPath(homeDir || os.homedir());
+  if (homeNorm) {
+    if (pathKey(norm) === pathKey(homeNorm) || isPathInside(homeNorm, norm)) {
+      return false;
+    }
+  }
+
+  const segs = lower.split('/').filter(Boolean);
+  for (const seg of segs) {
+    if (SENSITIVE_ROOT_SEGMENTS.has(seg)) return false;
+  }
+
+  // Never auto-allow ~/.gemini root (contains auth/config); allow only ~/.gemini/antigravity/brain (or scratch)
+  const geminiIdx = segs.indexOf('.gemini');
+  if (geminiIdx >= 0) {
+    if (!allowGeminiBrain) return false;
+    const sub1 = segs[geminiIdx + 1] || '';
+    const sub2 = segs[geminiIdx + 2] || '';
+    const isBrainOrScratch = sub1 === 'antigravity' && (sub2 === 'brain' || sub2 === 'scratch');
+    if (!isBrainOrScratch) return false;
+  }
+
+  return true;
+}
+
+function resolveRealAllowedRoots(allowedRoots = [], homeDir = '', realpathFn = fs.realpathSync) {
+  const realRoots = [];
+  const seen = new Set();
+  for (const raw of allowedRoots) {
+    if (!raw || typeof raw !== 'string') continue;
+    const expanded = expandLeadingTilde(raw, homeDir);
+    if (!isSafeAllowedReadRoot(expanded, { homeDir, allowGeminiBrain: true })) continue;
+    let resolved;
+    try {
+      resolved = normalizeLinkFsPath(realpathFn(expanded));
+    } catch {
+      continue;
+    }
+    if (!isSafeAllowedReadRoot(resolved, { homeDir, allowGeminiBrain: true })) continue;
+    const k = pathKey(resolved);
+    if (k && !seen.has(k)) {
+      seen.add(k);
+      realRoots.push(resolved);
+    }
+  }
+  return realRoots;
+}
+
+function assertRealPathWithinAllowedRoots(realPath, realRoots) {
+  if (!realRoots.length || !realRoots.some((root) => isPathInside(realPath, root))) {
+    throw new Error(
+      `出于安全策略，模型仅允许读取当前主机获准目录（已索引项目目录、Artifact 目录或已配置白名单目录）内的文件；目标真实路径不在允许范围内: ${realPath}。如需开放此目录，请在 Cross Threads 侧边栏「🌐 远端主机管理」中添加允许读取目录白名单。`
+    );
+  }
 }
 
 function sniffBinary(buffer) {
@@ -411,8 +562,9 @@ function extractLocalPdf(filePath, { page = 0, maxChars = 24000, renderImage = f
  * Resolve any link target (`file:///...`, `<E:/...>`, `/path:line`, `#L...`, relative path)
  * into a concrete filesystem path and optional line anchor.
  */
-export function resolveTargetFilePath(rawTarget, { baseDir = '' } = {}) {
-  const classified = classifyLinkTarget(rawTarget, { baseDir });
+export function resolveTargetFilePath(rawTarget, { baseDir = '', homeDir = '' } = {}) {
+  const expandedRaw = expandLeadingTilde(rawTarget, homeDir);
+  const classified = classifyLinkTarget(expandedRaw, { baseDir });
   if (classified && classified.kind === 'file') {
     let resolved = classified.path;
     if (classified.isRelative && baseDir) {
@@ -426,7 +578,7 @@ export function resolveTargetFilePath(rawTarget, { baseDir = '' } = {}) {
   }
 
   // Direct raw filesystem path fallback
-  const stripped = String(rawTarget || '').trim().replace(/^<|>$/g, '');
+  const stripped = String(expandedRaw || '').trim().replace(/^<|>$/g, '');
   const resolved = baseDir && !path.isAbsolute(stripped)
     ? resolveRelativeLinkPath(stripped, baseDir)
     : normalizeLinkFsPath(stripped);
@@ -437,13 +589,26 @@ export function resolveTargetFilePath(rawTarget, { baseDir = '' } = {}) {
  * Strictly read-only local file/directory/PDF/image reader.
  */
 export function readLocalLinkedFile(params = {}) {
+  const homeDir = params.homeDir || '';
   const resolvedInfo = resolveTargetFilePath(params.target || params.path || '', {
     baseDir: params.baseDir || '',
+    homeDir,
   });
-  const safePath = assertSafeReadablePath(resolvedInfo.path);
+  const candidatePath = assertSafeReadablePath(resolvedInfo.path);
 
-  if (!fs.existsSync(safePath)) {
-    throw new Error(`文件或目录不存在: ${safePath}`);
+  if (!fs.existsSync(candidatePath)) {
+    throw new Error(`文件或目录不存在: ${candidatePath}`);
+  }
+
+  // Resolve symlinks / junctions BEFORE reading and re-run all safety & allowlist checks on the real path
+  const realpathFn = typeof params._realpathSync === 'function' ? params._realpathSync : fs.realpathSync;
+  const safePath = assertSafeReadablePath(realpathFn(candidatePath));
+  const enforceAllowedRoots = Boolean(params.enforceAllowedRoots);
+  const realAllowedRoots = enforceAllowedRoots
+    ? resolveRealAllowedRoots(params.allowedRoots || [], homeDir, realpathFn)
+    : [];
+  if (enforceAllowedRoots) {
+    assertRealPathWithinAllowedRoots(safePath, realAllowedRoots);
   }
 
   const stat = fs.statSync(safePath);
@@ -454,30 +619,41 @@ export function readLocalLinkedFile(params = {}) {
   // 1. Directory listing
   if (stat.isDirectory()) {
     const rawEntries = fs.readdirSync(safePath, { withFileTypes: true });
-    const entries = rawEntries
-      .map((ent) => {
-        const full = normalizeLinkFsPath(path.join(safePath, ent.name));
-        let size = 0;
-        let isDir = ent.isDirectory();
-        if (!isDir) {
-          try {
-            const st = fs.statSync(full);
-            size = st.size;
-            isDir = st.isDirectory();
-          } catch {}
+    const entries = [];
+    for (const ent of rawEntries) {
+      const full = normalizeLinkFsPath(path.join(safePath, ent.name));
+      let entReal = full;
+      try {
+        entReal = normalizeLinkFsPath(realpathFn(full));
+        assertSafeReadablePath(entReal);
+        if (enforceAllowedRoots && !realAllowedRoots.some((root) => isPathInside(entReal, root))) {
+          continue;
         }
-        return {
-          name: ent.name,
-          kind: isDir ? 'dir' : 'file',
-          size,
-          path: full,
-          ext: isDir ? '' : getPathExtension(ent.name),
-        };
-      })
-      .sort((a, b) => {
-        if (a.kind !== b.kind) return a.kind === 'dir' ? -1 : 1;
-        return a.name.localeCompare(b.name);
+      } catch {
+        // Hide entries that fail safety or escape allowed roots via symlink
+        continue;
+      }
+      let size = 0;
+      let isDir = ent.isDirectory();
+      if (!isDir) {
+        try {
+          const st = fs.statSync(entReal);
+          size = st.size;
+          isDir = st.isDirectory();
+        } catch {}
+      }
+      entries.push({
+        name: ent.name,
+        kind: isDir ? 'dir' : 'file',
+        size,
+        path: full,
+        ext: isDir ? '' : getPathExtension(ent.name),
       });
+    }
+    entries.sort((a, b) => {
+      if (a.kind !== b.kind) return a.kind === 'dir' ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
 
     const maxEntries = 200;
     return {
@@ -864,10 +1040,11 @@ export function openLocalTarget({ mode, target }, options = {}) {
   }
 
   const resolvedInfo = resolveTargetFilePath(raw);
-  const safePath = assertSafeReadablePath(resolvedInfo.path);
-  if (!fs.existsSync(safePath)) {
-    throw new Error(`本地路径不存在: ${safePath}`);
+  const candidatePath = assertSafeReadablePath(resolvedInfo.path);
+  if (!fs.existsSync(candidatePath)) {
+    throw new Error(`本地路径不存在: ${candidatePath}`);
   }
+  const safePath = assertSafeReadablePath(fs.realpathSync(candidatePath));
   const st = fs.statSync(safePath);
 
   if (m === 'reveal') {

@@ -14,7 +14,7 @@ import {
   saveHostRegistry,
   upsertManagedHost,
 } from '../src/sshHosts.mjs';
-import { resolveHost } from '../src/sshRemote.mjs';
+import { resolveEnabledHost, resolveHost, resolveKnownHost } from '../src/sshRemote.mjs';
 
 test('assertValidSshTarget blocks option injection and unsafe characters', () => {
   assert.equal(assertValidSshTarget('gpu-box'), 'gpu-box');
@@ -233,10 +233,15 @@ test('discoverSshHosts and resolveHost keep aliases with different jump hosts or
     assert.ok(wildProd && wildStaging);
     assert.notEqual(wildProd.id, wildStaging.id);
 
-    // resolveHost for staging-app MUST return staging-app, never prod-app
-    assert.equal(resolveHost(dataDir, 'staging-app', opts)?.sshAlias, 'staging-app');
-    assert.equal(resolveHost(dataDir, 'prod-app', opts)?.sshAlias, 'prod-app');
-    assert.equal(resolveHost(dataDir, 'direct-app', opts)?.sshAlias, 'direct-app');
+    // Safe-by-default resolveHost / resolveEnabledHost MUST reject merely-discovered (not yet enabled) hosts
+    assert.equal(resolveHost(dataDir, 'staging-app', opts), null);
+    assert.equal(resolveEnabledHost(dataDir, 'staging-app', opts), null);
+
+    // Discovery lookup (resolveKnownHost / enabledOnly: false) MUST keep distinct routes separate
+    assert.equal(resolveKnownHost(dataDir, 'staging-app', opts)?.sshAlias, 'staging-app');
+    assert.equal(resolveKnownHost(dataDir, 'prod-app', opts)?.sshAlias, 'prod-app');
+    assert.equal(resolveKnownHost(dataDir, 'direct-app', opts)?.sshAlias, 'direct-app');
+    assert.equal(resolveHost(dataDir, 'staging-app', { ...opts, enabledOnly: false })?.sshAlias, 'staging-app');
 
     // Simulate legacy remote-hosts.json where prod-app & staging-app were previously merged under deploy@10.0.0.10:22
     saveHostRegistry(dataDir, {
@@ -256,11 +261,19 @@ test('discoverSshHosts and resolveHost keep aliases with different jump hosts or
       ],
     });
 
-    const migratedStaging = resolveHost(dataDir, 'staging-app', opts);
-    const migratedProd = resolveHost(dataDir, 'prod-app', opts);
+    const migratedStaging = resolveKnownHost(dataDir, 'staging-app', opts);
+    const migratedProd = resolveEnabledHost(dataDir, 'prod-app', opts);
     assert.equal(migratedStaging?.sshAlias, 'staging-app', 'Legacy merged registry must not redirect staging-app to prod-app');
     assert.equal(migratedProd?.sshAlias, 'prod-app');
     assert.notEqual(migratedStaging?.id, migratedProd?.id);
+    // staging-app is NOT enabled, so resolveEnabledHost must return null
+    assert.equal(resolveEnabledHost(dataDir, 'staging-app', opts), null);
+
+    // Explicitly disabling prod-app MUST block resolveHost / resolveEnabledHost immediately
+    upsertManagedHost(dataDir, { id: migratedProd.id, sshAlias: 'prod-app', enabled: false }, opts);
+    assert.equal(resolveHost(dataDir, 'prod-app', opts), null);
+    assert.equal(resolveEnabledHost(dataDir, 'prod-app', opts), null);
+    assert.equal(resolveKnownHost(dataDir, 'prod-app', opts)?.enabled, false);
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

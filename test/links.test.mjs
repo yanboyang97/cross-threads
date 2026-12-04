@@ -173,14 +173,150 @@ test('readLocalLinkedFile reads text with line anchors, directories, PNG images,
     assert.equal(imgRead.mimeType, 'image/png');
     assert.ok(imgRead.imageDataUrl.startsWith('data:image/png;base64,'));
 
-    // Secret / credential blocking
+    // Secret / credential blocking (expanded blocklist)
     assert.throws(() => assertSafeReadablePath('/home/alice/.ssh/id_ed25519'), /安全策略/);
+    assert.throws(() => assertSafeReadablePath('/home/alice/.ssh'), /安全策略/);
+    assert.throws(() => assertSafeReadablePath('/home/alice/.ssh/config'), /安全策略/);
     assert.throws(() => assertSafeReadablePath('C:\\Users\\alice\\.aws\\credentials'), /安全策略/);
+    assert.throws(() => assertSafeReadablePath('/home/alice/.kube/config'), /安全策略/);
+    assert.throws(() => assertSafeReadablePath('/home/alice/.codex/auth.json'), /安全策略/);
     assert.throws(() => assertSafeReadablePath('/home/alice/project/.env'), /安全策略/);
+    assert.throws(() => assertSafeReadablePath('/home/alice/project/.env.staging'), /安全策略/);
     assert.throws(() => assertSafeReadablePath('/home/alice/cert.pem'), /安全策略/);
+    assert.throws(() => assertSafeReadablePath('/home/alice/server.key'), /安全策略/);
     // Public keys & .env.example remain allowed
     assert.doesNotThrow(() => assertSafeReadablePath('/home/alice/.ssh/id_ed25519.pub'));
     assert.doesNotThrow(() => assertSafeReadablePath('/home/alice/project/.env.example'));
+
+    // Realpath symlink/junction escape & per-host allowedRoots enforcement
+    const allowedDir = path.join(tmpDir, 'allowed-project');
+    const outsideDir = path.join(tmpDir, 'outside-secret-dir');
+    fs.mkdirSync(allowedDir, { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.writeFileSync(path.join(allowedDir, 'ok.txt'), 'inside allowed root\n', 'utf8');
+    fs.writeFileSync(path.join(outsideDir, 'private.txt'), 'outside content\n', 'utf8');
+    fs.writeFileSync(path.join(outsideDir, '.env'), 'API_SECRET=123\n', 'utf8');
+
+    // Allowed read succeeds; direct out-of-root read is blocked
+    const insideRead = readLocalLinkedFile({
+      target: path.join(allowedDir, 'ok.txt'),
+      enforceAllowedRoots: true,
+      allowedRoots: [allowedDir],
+    });
+    assert.match(insideRead.content, /inside allowed root/);
+    assert.throws(
+      () =>
+        readLocalLinkedFile({
+          target: path.join(outsideDir, 'private.txt'),
+          enforceAllowedRoots: true,
+          allowedRoots: [allowedDir],
+        }),
+      /不在允许范围内/
+    );
+
+    // Parent traversal (`..`) out of allowedDir MUST be blocked
+    assert.throws(
+      () =>
+        readLocalLinkedFile({
+          target: '../outside-secret-dir/private.txt',
+          baseDir: allowedDir,
+          enforceAllowedRoots: true,
+          allowedRoots: [allowedDir],
+        }),
+      /不在允许范围内/
+    );
+
+    // Deterministic realpath symlink-escape tests (always runs even in restricted Windows sandboxes)
+    const decoyFile = path.join(allowedDir, 'decoy.md');
+    fs.writeFileSync(decoyFile, 'placeholder\n', 'utf8');
+    assert.throws(
+      () =>
+        readLocalLinkedFile({
+          target: decoyFile,
+          enforceAllowedRoots: true,
+          allowedRoots: [allowedDir],
+          _realpathSync: (p) => (p === decoyFile ? path.join(outsideDir, 'private.txt') : fs.realpathSync(p)),
+        }),
+      /不在允许范围内/
+    );
+    assert.throws(
+      () =>
+        readLocalLinkedFile({
+          target: decoyFile,
+          enforceAllowedRoots: false,
+          _realpathSync: (p) => (p === decoyFile ? path.join(outsideDir, '.env') : fs.realpathSync(p)),
+        }),
+      /安全策略/
+    );
+    const listedWithSimulatedEscape = readLocalLinkedFile({
+      target: allowedDir,
+      enforceAllowedRoots: true,
+      allowedRoots: [allowedDir],
+      _realpathSync: (p) => (p === decoyFile ? path.join(outsideDir, 'private.txt') : fs.realpathSync(p)),
+    });
+    assert.ok(listedWithSimulatedEscape.entries.some((e) => e.name === 'ok.txt'));
+    assert.ok(!listedWithSimulatedEscape.entries.some((e) => e.name === 'decoy.md'));
+
+    // Real OS symlink/junction escape test (runs on Linux, macOS, and Windows when symlink/junction creation is permitted)
+    const linkDir = path.join(allowedDir, 'escape-link');
+    let createdDirLink = false;
+    try {
+      fs.symlinkSync(outsideDir, linkDir, process.platform === 'win32' ? 'junction' : 'dir');
+      createdDirLink = true;
+    } catch (err) {
+      if (err?.code !== 'EPERM') throw err;
+    }
+    if (createdDirLink) {
+      assert.throws(
+        () =>
+          readLocalLinkedFile({
+            target: path.join(linkDir, 'private.txt'),
+            enforceAllowedRoots: true,
+            allowedRoots: [allowedDir],
+          }),
+        /不在允许范围内/
+      );
+      assert.throws(
+        () =>
+          readLocalLinkedFile({
+            target: path.join(linkDir, '.env'),
+            enforceAllowedRoots: false,
+          }),
+        /安全策略/
+      );
+      const listedAllowed = readLocalLinkedFile({
+        target: allowedDir,
+        enforceAllowedRoots: true,
+        allowedRoots: [allowedDir],
+      });
+      assert.ok(listedAllowed.entries.some((e) => e.name === 'ok.txt'));
+      assert.ok(!listedAllowed.entries.some((e) => e.name === 'escape-link'));
+    }
+
+    // Also test direct file symlink to .env whenever OS permissions allow file symlinks
+    const fileLinkPath = path.join(allowedDir, 'innocent.md');
+    let createdFileLink = false;
+    try {
+      fs.symlinkSync(path.join(outsideDir, '.env'), fileLinkPath, 'file');
+      createdFileLink = true;
+    } catch (err) {
+      if (err?.code !== 'EPERM') throw err;
+    }
+    if (createdFileLink) {
+      assert.throws(
+        () => readLocalLinkedFile({ target: fileLinkPath, enforceAllowedRoots: false }),
+        /安全策略/
+      );
+      assert.throws(
+        () =>
+          readLocalLinkedFile({
+            target: fileLinkPath,
+            enforceAllowedRoots: true,
+            allowedRoots: [allowedDir],
+          }),
+        /安全策略/
+      );
+    }
 
     // openLocalTarget rejects unsafe schemes and executables
     assert.throws(() => openLocalTarget({ mode: 'url', target: 'file:///C:/Windows/calc.exe' }), /仅允许打开 http\/https/);

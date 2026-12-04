@@ -531,10 +531,14 @@ def build_index(args):
         general["isShared"] = general["agyCount"] > 0 and general["codexCount"] > 0
         projects.append(general)
 
-    limit = int(args.get("limit") or 200)
+    raw_limit = args.get("limit")
+    if raw_limit is None:
+        limit = 200
+    else:
+        limit = int(raw_limit)
     return {
         "projects": projects,
-        "threads": out_threads[:limit],
+        "threads": out_threads if limit <= 0 else out_threads[:limit],
         "stats": {
             "totalProjects": len(projects),
             "sharedProjects": len([p for p in projects if p["key"] != GENERAL_KEY and p["isShared"]]),
@@ -1004,26 +1008,49 @@ def cmd_search(args):
     query = (args.get("query") or "").strip()
     ql = query.lower()
     src_filter = args.get("source") or "all"
-    limit = int(args.get("limit") or 20)
-    idx = build_index({"limit": 200, "projectLabelHints": args.get("projectLabelHints") or {}})
-    cands = [t for t in idx["threads"] if src_filter == "all" or t["source"] == src_filter]
-    matches = []
-    seen = set()
-    for t in cands:
-        hay = (t["title"] + "\n" + (t.get("preview") or "") + "\n" + (t.get("memorySummary") or "")).lower()
-        if ql in hay:
-            seen.add((t["source"], t["id"]))
-            item = dict(t)
-            item["matchType"] = "metadata"
-            item["snippet"] = t.get("preview") or t["title"]
-            matches.append(item)
-    scanned = 0
-    for t in cands:
-        if len(matches) >= limit or scanned >= 25:
-            break
-        key = (t["source"], t["id"])
-        if key in seen:
+    proj_filter = (args.get("project") or "").strip().lower()
+    limit = min(max(int(args.get("limit") or 20), 1), 60)
+    scan_offset = max(0, int(args.get("scanOffset") or 0))
+    scan_limit = min(max(int(args.get("scanLimit") or 35), 5), 150)
+
+    idx = build_index({
+        "limit": 0,
+        "includeArchived": bool(args.get("includeArchived")),
+        "projectLabelHints": args.get("projectLabelHints") or {},
+    })
+    cands = []
+    for t in idx["threads"]:
+        if src_filter != "all" and t["source"] != src_filter:
             continue
+        if proj_filter and proj_filter != "all" and proj_filter != "*":
+            pk = (t.get("projectKey") or "").lower()
+            pn = (t.get("projectName") or "").lower()
+            pp = (t.get("projectPath") or "").lower()
+            if proj_filter not in pk and proj_filter not in pn and proj_filter not in pp:
+                continue
+        cands.append(t)
+
+    matches = []
+    meta_seen = set()
+    for t in cands:
+        hay = (t["title"] + "\n" + (t.get("preview") or "") + "\n" + (t.get("memorySummary") or "") + "\n" + (t.get("id") or "")).lower()
+        if ql in hay:
+            key = (t["source"], t["id"])
+            meta_seen.add(key)
+            if scan_offset == 0:
+                item = dict(t)
+                item["matchType"] = "metadata"
+                item["snippet"] = t.get("preview") or t["title"]
+                matches.append(item)
+
+    body_cands = [t for t in cands if (t["source"], t["id"]) not in meta_seen]
+    window = body_cands[scan_offset : scan_offset + scan_limit]
+    scanned = 0
+    stopped_early = False
+    for t in window:
+        if len(matches) >= limit:
+            stopped_early = True
+            break
         scanned += 1
         turns = read_agy_turns(t["id"], False) if t["source"] == "agy" else read_codex_turns(t["id"], False)
         for turn in turns:
@@ -1033,14 +1060,31 @@ def cmd_search(args):
                 st = max(0, pos - 50)
                 en = min(len(txt), pos + len(query) + 110)
                 snip = ("…" if st > 0 else "") + re.sub(r"\s+", " ", txt[st:en]) + ("…" if en < len(txt) else "")
-                seen.add(key)
                 item = dict(t)
                 item["matchType"] = "content"
                 item["matchedTurnIndex"] = turn["index"]
                 item["snippet"] = snip
                 matches.append(item)
                 break
-    return {"threads": matches[:limit], "totalMatching": len(matches)}
+
+    scanned_through = min(scan_offset + scanned, len(body_cands))
+    has_more = scanned_through < len(body_cands)
+    return {
+        "threads": matches[:limit],
+        "totalMatching": len(matches),
+        "coverage": {
+            "totalCandidates": len(cands),
+            "metadataScanned": len(cands),
+            "metadataMatches": len(meta_seen),
+            "contentEligible": len(body_cands),
+            "contentScanOffset": scan_offset,
+            "contentScanned": scanned,
+            "contentScannedThrough": scanned_through,
+            "hasMoreContent": has_more,
+            "nextScanOffset": scanned_through if has_more else None,
+            "stoppedEarlyByLimit": stopped_early,
+        },
+    }
 
 
 def find_node():
@@ -1098,12 +1142,18 @@ def cmd_probe():
 
 
 BLOCKED_BASENAMES = set([
-    "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "id_xmss",
-    ".netrc", "_netrc", ".git-credentials", ".npmrc", ".pypirc",
+    "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "id_xmss", "id_ed25519_sk", "id_ecdsa_sk",
+    ".netrc", "_netrc", ".git-credentials", ".npmrc", ".yarnrc.yml", ".pypirc", ".pgpass", ".my.cnf",
     "shadow", "gshadow", "master.passwd", "authorized_keys",
-    "credentials.json", ".env", ".env.local", ".env.production", ".env.development",
+    "credentials.json", "application_default_credentials.json", "auth.json", "cookies.sqlite", "login data",
+    ".bash_history", ".zsh_history", ".python_history", ".node_repl_history", "consolehost_history.txt",
+    ".env", ".env.local", ".env.production", ".env.development",
 ])
-BLOCKED_EXTS = set([".pem", ".p12", ".pfx", ".jks", ".kdbx", ".ppk"])
+SAFE_ENV_BASENAMES = set([
+    ".env.example", ".env.sample", ".env.template", ".env.dist", ".env.schema",
+])
+BLOCKED_EXTS = set([".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".ppk", ".ovpn", ".pkcs12"])
+SENSITIVE_ROOT_SEGMENTS = set([".ssh", ".aws", ".gnupg", ".kube", ".docker", ".azure", ".codex", ".git"])
 IMAGE_MIME_BY_EXT = {
     ".png": "image/png",
     ".jpg": "image/jpeg",
@@ -1118,17 +1168,88 @@ IMAGE_MIME_BY_EXT = {
 def assert_safe_readable_path(p):
     norm = os.path.normpath(p)
     lower = norm.replace("\\", "/").lower()
-    base = os.path.basename(norm).lower()
+    raw_base = os.path.basename(norm).lower()
+    base = raw_base.rstrip(". ") or raw_base
     ext = os.path.splitext(base)[1].lower()
     if base in BLOCKED_BASENAMES or ext in BLOCKED_EXTS:
         raise ValueError("出于安全策略，只读链接访问已屏蔽私钥与凭据类文件: " + base)
-    if re.search(r"/\.ssh/(?!config$|known_hosts$|[^/]+\.pub$)[^/]+$", lower):
-        raise ValueError("出于安全策略，禁止通过链接工具读取 ~/.ssh 私钥文件: " + base)
-    if re.search(r"/\.aws/credentials$", lower) or "/.gnupg/" in lower:
+    if (base == ".env" or base.startswith(".env.")) and base not in SAFE_ENV_BASENAMES:
+        raise ValueError("出于安全策略，只读链接访问已屏蔽环境变量凭据文件: " + base)
+    if re.search(r"/\.ssh(?:/|$)", lower) and not re.search(r"/\.ssh/[^/]+\.pub$", lower):
+        raise ValueError("出于安全策略，禁止通过链接工具读取 ~/.ssh 目录或私钥配置: " + (base or ".ssh"))
+    if (
+        re.search(r"/\.aws(?:/|$)", lower)
+        or re.search(r"/\.gnupg(?:/|$)", lower)
+        or re.search(r"/\.kube(?:/|$)", lower)
+        or re.search(r"/\.azure(?:/|$)", lower)
+        or re.search(r"/\.config/gcloud(?:/|$)", lower)
+        or re.search(r"/\.config/gh/hosts\.yml$", lower)
+        or re.search(r"/\.docker/config\.json$", lower)
+        or re.search(r"/\.codex/auth\.json$", lower)
+        or re.search(r"/\.gemini/(?:oauth_creds|google_accounts|[^/]*credentials[^/]*|[^/]*token[^/]*)\.json$", lower)
+    ):
         raise ValueError("出于安全策略，禁止通过链接工具读取凭据目录文件: " + base)
-    if lower.startswith("/dev/") or re.match(r"^/proc/[^/]+/environ$", lower):
-        raise ValueError("出于安全策略，禁止读取系统特殊设备文件: " + norm)
+    if re.match(r"^/dev(?:/|$)", lower) or re.match(r"^/proc/[^/]+/(?:environ|cmdline|mem|maps|fd(?:/|$))", lower):
+        raise ValueError("出于安全策略，禁止读取系统特殊设备或进程敏感文件: " + norm)
     return norm
+
+
+def _is_path_inside(child, root):
+    c = os.path.normpath(child)
+    r = os.path.normpath(root)
+    if c == r:
+        return True
+    pfx = r if r.endswith(os.sep) else (r + os.sep)
+    return c.startswith(pfx)
+
+
+def is_safe_allowed_read_root(p):
+    if not p:
+        return False
+    norm = os.path.normpath(os.path.expanduser(p))
+    slash = norm.replace("\\", "/").rstrip("/") or "/"
+    lower = slash.lower()
+    if lower == "/" or re.match(r"^[a-z]:$", lower):
+        return False
+    if re.match(r"^/(?:etc|dev|proc|sys|boot|root)(?:/|$)", lower):
+        return False
+    home_real = os.path.realpath(HOME)
+    if norm == HOME or norm == home_real or _is_path_inside(HOME, norm) or _is_path_inside(home_real, norm):
+        return False
+    segs = [s for s in lower.split("/") if s]
+    for seg in segs:
+        if seg in SENSITIVE_ROOT_SEGMENTS:
+            return False
+    if ".gemini" in segs:
+        gi = segs.index(".gemini")
+        sub1 = segs[gi + 1] if gi + 1 < len(segs) else ""
+        sub2 = segs[gi + 2] if gi + 2 < len(segs) else ""
+        if not (sub1 == "antigravity" and sub2 in ("brain", "scratch")):
+            return False
+    return True
+
+
+def resolve_real_allowed_roots(raw_roots):
+    out = []
+    seen = set()
+    for r in raw_roots or []:
+        if not isinstance(r, str) or not r.strip():
+            continue
+        exp = os.path.expanduser(r.strip())
+        if not is_safe_allowed_read_root(exp):
+            continue
+        if not os.path.exists(exp):
+            continue
+        try:
+            rr = os.path.realpath(exp)
+        except Exception:
+            continue
+        if not is_safe_allowed_read_root(rr):
+            continue
+        if rr not in seen:
+            seen.add(rr)
+            out.append(rr)
+    return out
 
 
 def sniff_binary_bytes(buf):
@@ -1303,12 +1424,26 @@ def cmd_read_file(args):
     if base_dir and not os.path.isabs(raw_path):
         raw_path = os.path.join(base_dir, raw_path)
     try:
-        safe_path = assert_safe_readable_path(raw_path)
+        candidate_path = assert_safe_readable_path(raw_path)
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
-    if not os.path.exists(safe_path):
-        return {"ok": False, "error": "远端文件或目录不存在: " + safe_path}
+    if not os.path.exists(candidate_path):
+        return {"ok": False, "error": "远端文件或目录不存在: " + candidate_path}
+
+    try:
+        safe_path = assert_safe_readable_path(os.path.realpath(candidate_path))
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+    enforce_roots = bool(args.get("enforceAllowedRoots"))
+    real_allowed_roots = resolve_real_allowed_roots(args.get("allowedRoots") or []) if enforce_roots else []
+    if enforce_roots:
+        if not real_allowed_roots or not any(_is_path_inside(safe_path, root) for root in real_allowed_roots):
+            return {
+                "ok": False,
+                "error": "出于安全策略，模型仅允许读取该远端主机获准目录（已索引项目目录、Artifact 目录或已配置白名单目录）内的文件；目标真实路径不在允许范围内: " + safe_path,
+            }
 
     try:
         st = os.stat(safe_path)
@@ -1324,11 +1459,18 @@ def cmd_read_file(args):
         try:
             for nm in os.listdir(safe_path):
                 full = os.path.normpath(os.path.join(safe_path, nm))
-                is_dir = os.path.isdir(full)
+                try:
+                    ent_real = os.path.realpath(full)
+                    assert_safe_readable_path(ent_real)
+                    if enforce_roots and not any(_is_path_inside(ent_real, root) for root in real_allowed_roots):
+                        continue
+                except Exception:
+                    continue
+                is_dir = os.path.isdir(ent_real)
                 sz = 0
                 if not is_dir:
                     try:
-                        sz = os.path.getsize(full)
+                        sz = os.path.getsize(ent_real)
                     except Exception:
                         sz = 0
                 entries.append({

@@ -594,3 +594,141 @@ test('Codex reader preserves upstream user_message events, applies thread_rolled
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('searchUnifiedThreads scans 100% of titles beyond 200 threads and paginates older body scans with explicit coverage', async () => {
+  await ensureSqliteReady();
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cross-threads-search-scale-'));
+  try {
+    const agyAppDir = path.join(tmpRoot, 'agy_app');
+    const agyConfigDir = path.join(tmpRoot, 'agy_cfg');
+    const codexDir = path.join(tmpRoot, 'codex');
+    fs.mkdirSync(agyAppDir, { recursive: true });
+    fs.mkdirSync(agyConfigDir, { recursive: true });
+    fs.mkdirSync(codexDir, { recursive: true });
+
+    const statements = [
+      `
+        CREATE TABLE conversation_summaries (
+          conversation_id text PRIMARY KEY,
+          title text NOT NULL DEFAULT "",
+          preview text NOT NULL DEFAULT "",
+          step_count integer NOT NULL DEFAULT 0,
+          last_modified_time datetime NOT NULL,
+          workspace_uris text NOT NULL,
+          status text NOT NULL DEFAULT "",
+          project_id text NOT NULL DEFAULT "",
+          parent_conversation_id text NOT NULL DEFAULT "",
+          nesting_depth integer NOT NULL DEFAULT 0,
+          killed numeric NOT NULL DEFAULT false,
+          last_user_input_time datetime NOT NULL
+        );
+      `,
+    ];
+
+    // Create 205 threads ordered from newest (i=0) to oldest (i=204)
+    // - Thread #205 (i=204, oldest, beyond 200!) has the keyword in its title
+    // - Thread #42 (i=41, beyond a 35-thread body window!) has the keyword ONLY inside its transcript body
+    const baseSec = 1796000000;
+    for (let i = 0; i < 205; i++) {
+      const id = `agy-t-${String(i).padStart(3, '0')}`;
+      const ts = new Date((baseSec - i * 60) * 1000).toISOString().replace('T', ' ').replace('Z', '+00:00');
+      const title = i === 204 ? 'Historical Architecture TITLE_NEEDLE_205' : `Routine Session #${i}`;
+      statements.push({
+        sql: "INSERT INTO conversation_summaries VALUES (?, ?, ?, 2, ?, ?, 'IDLE', '', '', 0, 0, ?)",
+        params: [id, title, `Preview ${i}`, ts, `["file:///repo/demo"]`, ts],
+      });
+      if (i < 55) {
+        const logDir = path.join(agyAppDir, 'brain', id, '.system_generated', 'logs');
+        fs.mkdirSync(logDir, { recursive: true });
+        const body = i === 41 ? 'Deep historical body match: BODY_NEEDLE_42 found here.' : `Standard log ${i}`;
+        fs.writeFileSync(
+          path.join(logDir, 'transcript_full.jsonl'),
+          JSON.stringify({ type: 'PLANNER_RESPONSE', created_at: '2026-12-01T10:00:00Z', content: body }) + '\n',
+          'utf8'
+        );
+      }
+    }
+
+    initFixtureDb(path.join(agyAppDir, 'conversation_summaries.db'), statements);
+    const opts = { agyAppDir, agyConfigDir, codexDir, homeDir: tmpRoot };
+
+    // 1. Thread #205's title MUST be found immediately on first search (no 200-thread truncation!)
+    const titleHit = searchUnifiedThreads({ query: 'TITLE_NEEDLE_205', scanLimit: 35 }, opts);
+    assert.equal(titleHit.threads.length, 1);
+    assert.equal(titleHit.threads[0].id, 'agy-t-204');
+    assert.equal(titleHit.coverage.totalCandidates, 205);
+    assert.equal(titleHit.coverage.metadataScanned, 205);
+
+    // 2. Thread #42's body is outside the first 35-thread body window, so coverage MUST report hasMoreContent + nextScanOffset=35
+    const page1 = searchUnifiedThreads({ query: 'BODY_NEEDLE_42', scanLimit: 35, scanOffset: 0 }, opts);
+    assert.equal(page1.threads.length, 0);
+    assert.equal(page1.coverage.contentScanned, 35);
+    assert.equal(page1.coverage.hasMoreContent, true);
+    assert.equal(page1.coverage.nextScanOffset, 35);
+
+    // 3. Continuing with scanOffset=35 MUST locate Thread #42's body cleanly
+    const page2 = searchUnifiedThreads({ query: 'BODY_NEEDLE_42', scanLimit: 35, scanOffset: 35 }, opts);
+    assert.equal(page2.threads.length, 1);
+    assert.equal(page2.threads[0].id, 'agy-t-041');
+    assert.equal(page2.threads[0].matchType, 'content');
+    assert.equal(page2.coverage.contentScanOffset, 35);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('readUnifiedThread enforces unified maxChars budget across both formattedCitation and turns when applyBudgetToTurns=true', async () => {
+  await ensureSqliteReady();
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cross-threads-budget-'));
+  try {
+    const agyAppDir = path.join(tmpRoot, 'agy_app');
+    const agyConfigDir = path.join(tmpRoot, 'agy_cfg');
+    const codexDir = path.join(tmpRoot, 'codex');
+    const logDir = path.join(agyAppDir, 'brain', 'agy-huge', '.system_generated', 'logs');
+    fs.mkdirSync(logDir, { recursive: true });
+    fs.mkdirSync(agyConfigDir, { recursive: true });
+    fs.mkdirSync(codexDir, { recursive: true });
+
+    const giantText = 'A'.repeat(50017);
+    fs.writeFileSync(
+      path.join(logDir, 'transcript_full.jsonl'),
+      [
+        JSON.stringify({ type: 'USER_INPUT', created_at: '2026-12-01T10:00:00Z', content: `<USER_REQUEST>${giantText}</USER_REQUEST>` }),
+        JSON.stringify({ type: 'PLANNER_RESPONSE', created_at: '2026-12-01T10:00:05Z', content: 'Second turn reply' }),
+      ].join('\n'),
+      'utf8'
+    );
+
+    const opts = { agyAppDir, agyConfigDir, codexDir, homeDir: tmpRoot };
+
+    // Model path (applyBudgetToTurns=true): BOTH citation AND turns strictly obey maxChars=1000
+    const budgeted = readUnifiedThread(
+      { source: 'agy', id: 'agy-huge', maxChars: 1000, applyBudgetToTurns: true },
+      opts
+    );
+    assert.ok(budgeted.formattedCitation.length <= 1000, `Citation exceeded 1000 chars: ${budgeted.formattedCitation.length}`);
+    assert.equal(budgeted.truncated, true);
+    assert.equal(budgeted.turns.length, 1);
+    assert.ok(budgeted.turns[0].text.length <= 1000, `Turn text exceeded 1000 chars: ${budgeted.turns[0].text.length}`);
+    assert.equal(budgeted.turns[0].truncated, true);
+    assert.equal(budgeted.turns[0].originalCharLength, 50017);
+    assert.equal(budgeted.nextTurnIndex, 1);
+
+    // Pagination via startTurnIndex reaches Turn #2 cleanly
+    const page2 = readUnifiedThread(
+      { source: 'agy', id: 'agy-huge', maxChars: 1000, startTurnIndex: budgeted.nextTurnIndex, applyBudgetToTurns: true },
+      opts
+    );
+    assert.equal(page2.turns.length, 1);
+    assert.equal(page2.turns[0].text, 'Second turn reply');
+
+    // UI viewer / export path (applyBudgetToTurns=false) retains full untruncated turns
+    const fullView = readUnifiedThread(
+      { source: 'agy', id: 'agy-huge', maxChars: 1000, applyBudgetToTurns: false },
+      opts
+    );
+    assert.equal(fullView.turns[0].text.length, 50017);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
