@@ -4,7 +4,10 @@ import assert from 'node:assert/strict';
 import {
   buildReadThreadPointerCall,
   buildReadThreadPointerPrompt,
+  buildReloadMcpCommand,
+  buildReloadMcpPrompt,
   createLatestRequestGuard,
+  isServerVersionStale,
   runGuardedThreadOpen,
 } from '../src/ui/controller.js';
 
@@ -131,4 +134,31 @@ test('buildReadThreadPointerCall preserves canonical turn indices and commentary
   // Full-thread pointer with commentary ON -> preserves includeCommentary=true
   const promptAll = buildReadThreadPointerPrompt(detail, new Set(), { includeCommentary: true });
   assert.match(promptAll, /read_thread\(source="agy", id="conv-123", includeCommentary=true\)/);
+});
+
+test('isServerVersionStale and buildReloadMcpPrompt build official RefreshMcpServers instructions', () => {
+  assert.equal(isServerVersionStale('0.4.2', '0.5.2'), true);
+  assert.equal(isServerVersionStale('0.5.2', '0.5.2'), false);
+  assert.equal(isServerVersionStale('', '0.5.2'), false);
+
+  const linuxCmd = buildReloadMcpCommand({ localOnly: true, isWindows: true });
+  assert.match(linuxCmd, /curl -sf/);
+  assert.match(linuxCmd, /RefreshMcpServers/);
+  assert.match(linuxCmd, /cross-threads_cross_threads/);
+
+  const winCmd = buildReloadMcpCommand({ localOnly: false, isWindows: true });
+  assert.match(winCmd, /Invoke-RestMethod/);
+  assert.match(winCmd, /RefreshMcpServers/);
+
+  const prompt = buildReloadMcpPrompt({
+    localOnly: true,
+    isWindows: true,
+    serverVersion: '0.4.2',
+    uiVersion: '0.5.2',
+    hostname: 'gpu-box',
+  });
+  assert.match(prompt, /gpu-box/);
+  assert.match(prompt, /v0\.4\.2/);
+  assert.match(prompt, /v0\.5\.2/);
+  assert.match(prompt, /```bash/);
 });

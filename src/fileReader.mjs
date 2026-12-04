@@ -798,6 +798,40 @@ export function formatLinkedFileForAgent(data) {
 }
 
 /**
+ * Build Windows spawn arguments/options for opening URLs, revealing files in Explorer,
+ * or opening documents with their default viewer.
+ * IMPORTANT: Never set `windowsHide: true` for GUI apps like `explorer.exe` —
+ * Windows `SW_HIDE` creates invisible (`Visible=False`) Explorer windows.
+ */
+export function buildWindowsOpenSpec(mode, target, isDirectory = false) {
+  const clean = String(target || '').replace(/"/g, '');
+  if (mode === 'url') {
+    return {
+      command: 'rundll32.exe',
+      args: ['url.dll,FileProtocolHandler', clean],
+      options: { detached: true, stdio: 'ignore', windowsHide: false },
+    };
+  }
+  if (mode === 'reveal') {
+    return {
+      command: 'explorer.exe',
+      args: isDirectory ? [`"${clean}"`] : [`/select,"${clean}"`],
+      options: {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: false,
+        windowsVerbatimArguments: true,
+      },
+    };
+  }
+  return {
+    command: 'explorer.exe',
+    args: [clean],
+    options: { detached: true, stdio: 'ignore', windowsHide: false },
+  };
+}
+
+/**
  * Safely open a validated external http(s) URL, reveal a local path in Explorer/Finder,
  * or open a safe non-executable local document (PDF/image/text) on explicit UI user action.
  * Strictly app-only (never exposed to models).
@@ -819,11 +853,8 @@ export function openLocalTarget({ mode, target }, options = {}) {
     }
     const href = parsed.href;
     if (process.platform === 'win32') {
-      spawn('rundll32.exe', ['url.dll,FileProtocolHandler', href], {
-        detached: true,
-        stdio: 'ignore',
-        windowsHide: true,
-      }).unref();
+      const spec = buildWindowsOpenSpec('url', href, false);
+      spawn(spec.command, spec.args, spec.options).unref();
     } else if (process.platform === 'darwin') {
       spawn('open', [href], { detached: true, stdio: 'ignore' }).unref();
     } else {
@@ -841,8 +872,8 @@ export function openLocalTarget({ mode, target }, options = {}) {
 
   if (m === 'reveal') {
     if (process.platform === 'win32') {
-      const args = st.isDirectory() ? [safePath] : ['/select,' + safePath];
-      spawn('explorer.exe', args, { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+      const spec = buildWindowsOpenSpec('reveal', safePath, st.isDirectory());
+      spawn(spec.command, spec.args, spec.options).unref();
     } else if (process.platform === 'darwin') {
       const args = st.isDirectory() ? [safePath] : ['-R', safePath];
       spawn('open', args, { detached: true, stdio: 'ignore' }).unref();
@@ -863,7 +894,8 @@ export function openLocalTarget({ mode, target }, options = {}) {
       throw new Error(`出于安全策略，不支持直接调用系统程序打开 ${ext || '无扩展名'} 类型文件，请使用内置预览或「显示位置」。`);
     }
     if (process.platform === 'win32') {
-      spawn('explorer.exe', [safePath], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+      const spec = buildWindowsOpenSpec('open', safePath, false);
+      spawn(spec.command, spec.args, spec.options).unref();
     } else if (process.platform === 'darwin') {
       spawn('open', [safePath], { detached: true, stdio: 'ignore' }).unref();
     } else {

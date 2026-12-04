@@ -117,3 +117,48 @@ export async function runGuardedThreadOpen({
     return { applied: false, stale: false, error: err };
   }
 }
+
+/**
+ * Detect when the running MCP server process is on a different version than the loaded UI bundle.
+ */
+export function isServerVersionStale(serverVersion, uiVersion) {
+  const s = String(serverVersion || '').trim();
+  const u = String(uiVersion || '').trim();
+  return Boolean(s && u && s !== u);
+}
+
+/**
+ * Build the official Antigravity RefreshMcpServers command and 1-click agent prompt
+ * for reloading `cross-threads_cross_threads` on the current host (local or SSH remote).
+ */
+export function buildReloadMcpCommand({ localOnly = false, isWindows = false } = {}) {
+  if (!localOnly && isWindows) {
+    return `Invoke-RestMethod -Method Post -Uri "http://$env:ANTIGRAVITY_LS_ADDRESS/exa.language_server_pb.LanguageServerService/RefreshMcpServers" -Headers @{'Content-Type'='application/json'; 'x-codeium-csrf-token'=$env:ANTIGRAVITY_CSRF_TOKEN} -Body '{"serverName":"cross-threads_cross_threads"}'`;
+  }
+  return `curl -sf -H "Content-Type: application/json" -H "x-codeium-csrf-token: \${ANTIGRAVITY_CSRF_TOKEN}" -d '{"serverName":"cross-threads_cross_threads"}' "http://\${ANTIGRAVITY_LS_ADDRESS:-localhost:5387}/exa.language_server_pb.LanguageServerService/RefreshMcpServers"`;
+}
+
+export function buildReloadMcpPrompt({
+  localOnly = false,
+  isWindows = false,
+  serverVersion = '',
+  uiVersion = '',
+  hostname = '',
+} = {}) {
+  const cmd = buildReloadMcpCommand({ localOnly, isWindows });
+  const lang = !localOnly && isWindows ? 'powershell' : 'bash';
+  const verHint =
+    serverVersion && uiVersion && serverVersion !== uiVersion
+      ? `（当前运行中为 v${serverVersion}，磁盘已更新到 v${uiVersion}）`
+      : '';
+  const where = localOnly && hostname ? `远端主机 ${hostname} 的` : '当前窗口的';
+  return [
+    `请在${where} Antigravity 终端中执行以下命令，调用官方 RefreshMcpServers 接口热重载 \`cross-threads_cross_threads\` MCP 服务${verHint}：`,
+    '',
+    `\`\`\`${lang}`,
+    cmd,
+    '```',
+    '',
+    '（命令使用当前环境自带的 `ANTIGRAVITY_LS_ADDRESS` 和 `ANTIGRAVITY_CSRF_TOKEN`，执行成功后通知我即可。）',
+  ].join('\n');
+}

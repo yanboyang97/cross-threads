@@ -73,7 +73,9 @@ export function sanitizeExportFilename(raw, fallback = 'conversation') {
 }
 
 export function getDefaultExportDir(options = {}) {
-  if (options.exportDir) return path.resolve(options.exportDir);
+  if (options.exportDir) {
+    return path.resolve(expandLeadingTilde(options.exportDir, options.homeDir || ''));
+  }
   const home = options.homeDir || getHomeDir();
   const downloads = path.join(home, 'Downloads');
   if (fs.existsSync(downloads)) {
@@ -106,6 +108,48 @@ function resolveRealAncestorPath(targetPath) {
   }
 }
 
+function assertPathNotSensitiveDir(resolved, realResolved) {
+  for (const checkPath of [resolved, realResolved]) {
+    const segments = checkPath.split(/[\\/]+/).filter(Boolean).map((s) => s.toLowerCase());
+    for (const seg of segments) {
+      if (BLOCKED_EXPORT_SEGMENTS.has(seg)) {
+        throw new Error(`出于安全策略，禁止导出到敏感目录: ${resolved}`);
+      }
+    }
+
+    const normSlash = checkPath.replace(/\\/g, '/').toLowerCase();
+    if (
+      /^\/(etc|usr|bin|sbin|boot|dev|proc|sys)(\/|$)/.test(normSlash) ||
+      /^[a-z]:\/windows(\/|$)/.test(normSlash)
+    ) {
+      throw new Error(`出于安全策略，禁止导出到系统目录: ${resolved}`);
+    }
+  }
+}
+
+export function assertSafeExportDir(dirPath, { homeDir = '' } = {}) {
+  const raw = String(dirPath || '').trim();
+  if (!raw || raw.includes('\u0000')) {
+    throw new Error('无效的导出目录路径');
+  }
+  const expanded = expandLeadingTilde(raw, homeDir);
+  const resolved = path.resolve(expanded);
+  const realResolved = resolveRealAncestorPath(resolved);
+  assertPathNotSensitiveDir(resolved, realResolved);
+
+  if (fs.existsSync(resolved)) {
+    try {
+      if (!fs.statSync(resolved).isDirectory()) {
+        throw new Error(`导出目录路径已存在且不是文件夹: ${resolved}`);
+      }
+    } catch (err) {
+      if (String(err?.message || '').includes('不是文件夹')) throw err;
+    }
+  }
+
+  return normalizeFsPath(resolved);
+}
+
 export function assertSafeExportPath(filePath, formatMeta) {
   const raw = String(filePath || '').trim();
   if (!raw || raw.includes('\u0000')) {
@@ -123,22 +167,8 @@ export function assertSafeExportPath(filePath, formatMeta) {
     if (baseLower.startsWith('.env') || baseLower.startsWith('id_')) {
       throw new Error(`出于安全策略，禁止导出到敏感文件名: ${resolved}`);
     }
-
-    const segments = checkPath.split(/[\\/]+/).filter(Boolean).map((s) => s.toLowerCase());
-    for (const seg of segments) {
-      if (BLOCKED_EXPORT_SEGMENTS.has(seg)) {
-        throw new Error(`出于安全策略，禁止导出到敏感目录: ${resolved}`);
-      }
-    }
-
-    const normSlash = checkPath.replace(/\\/g, '/').toLowerCase();
-    if (
-      /^\/(etc|usr|bin|sbin|boot|dev|proc|sys)(\/|$)/.test(normSlash) ||
-      /^[a-z]:\/windows(\/|$)/.test(normSlash)
-    ) {
-      throw new Error(`出于安全策略，禁止导出到系统目录: ${resolved}`);
-    }
   }
+  assertPathNotSensitiveDir(resolved, realResolved);
 
   return resolved;
 }
@@ -898,9 +928,25 @@ export function findPdfBrowserBinary() {
       '/usr/bin/google-chrome-stable',
       '/usr/bin/chromium',
       '/usr/bin/chromium-browser',
+      '/usr/lib64/chromium-browser/chromium-browser',
       '/usr/bin/microsoft-edge',
       '/usr/bin/microsoft-edge-stable'
     );
+    const pwCache = path.join(getHomeDir(), '.cache', 'ms-playwright');
+    try {
+      if (fs.existsSync(pwCache)) {
+        const dirs = fs.readdirSync(pwCache).sort().reverse();
+        for (const d of dirs) {
+          if (d.startsWith('chromium-')) {
+            fixedCandidates.push(path.join(pwCache, d, 'chrome-linux', 'chrome'));
+          } else if (d.startsWith('chromium_headless_shell-')) {
+            fixedCandidates.push(path.join(pwCache, d, 'chrome-linux', 'headless_shell'));
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
   }
 
   for (const cand of fixedCandidates) {
@@ -1021,7 +1067,15 @@ export async function renderHtmlToPdf(htmlContent, pdfPath, options = {}) {
       browserErr = `无头浏览器导出 PDF 失败 (${path.basename(browserBin)}): ${lastErr.slice(0, 260)}`;
     }
 
-    const weasy = whichBinary(['weasyprint']);
+    const home = getHomeDir();
+    const weasy =
+      whichBinary(['weasyprint']) ||
+      [
+        path.join(home, '.local', 'bin', 'weasyprint'),
+        path.join(home, 'miniconda3', 'bin', 'weasyprint'),
+        path.join(home, 'anaconda3', 'bin', 'weasyprint'),
+      ].find((p) => fs.existsSync(p)) ||
+      '';
     if (weasy) {
       const { code, stderr } = await spawnAsync(weasy, [tmpHtml, pdfPath], options.timeoutMs || 25000);
       if (code === 0 && isValidPdfFile(pdfPath)) {
@@ -1044,7 +1098,7 @@ export async function renderHtmlToPdf(htmlContent, pdfPath, options = {}) {
     }
 
     throw new Error(
-      '未检测到可用的 PDF 渲染引擎（Chrome / Edge / Chromium / weasyprint / wkhtmltopdf）。建议先导出为独立 HTML，再在浏览器中打印为 PDF。'
+      '当前主机未检测到可用的 PDF 渲染引擎（Chrome / Edge / Chromium / weasyprint / wkhtmltopdf）。可改导出独立 HTML，或在本机侧边栏直接导出该远端对话为 PDF。'
     );
   } finally {
     try {
@@ -1053,6 +1107,165 @@ export async function renderHtmlToPdf(htmlContent, pdfPath, options = {}) {
       // ignore temp cleanup failure on Windows file-lock lag
     }
   }
+}
+
+function spawnCapture(bin, args, { timeoutMs = 120000, env = process.env, windowsHide = true } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(bin, args, {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env,
+      windowsHide,
+    });
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      try { child.kill(); } catch {}
+      reject(new Error('文件夹选择已超时'));
+    }, timeoutMs);
+
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => {
+      if (stdout.length < 8192) stdout += chunk;
+    });
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk) => {
+      if (stderr.length < 4000) stderr += chunk;
+    });
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on('close', (code) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ code, stdout, stderr });
+    });
+  });
+}
+
+/**
+ * Open a native OS directory picker dialog (Windows / macOS / Linux desktop)
+ * and validate the selected folder with `assertSafeExportDir`.
+ * Strictly app-only (never exposed to models).
+ */
+export async function pickExportDirectoryDialog({ initialDir = '', homeDir = '' } = {}) {
+  const initCandidate = initialDir ? expandLeadingTilde(initialDir, homeDir) : getDefaultExportDir({ homeDir });
+  let existingInit = '';
+  try {
+    let cur = path.resolve(initCandidate);
+    while (cur && !fs.existsSync(cur)) {
+      const parent = path.dirname(cur);
+      if (parent === cur) break;
+      cur = parent;
+    }
+    if (cur && fs.existsSync(cur) && fs.statSync(cur).isDirectory()) {
+      existingInit = cur;
+    }
+  } catch {
+    existingInit = '';
+  }
+
+  const env = { ...process.env, CROSS_THREADS_INIT_DIR: existingInit };
+
+  if (process.platform === 'win32') {
+    const psScript = [
+      '[Console]::OutputEncoding = [System.Text.Encoding]::UTF8',
+      'Add-Type -AssemblyName System.Windows.Forms',
+      '$owner = New-Object System.Windows.Forms.Form',
+      '$owner.TopMost = $true',
+      '$owner.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen',
+      '$owner.Width = 0; $owner.Height = 0; $owner.ShowInTaskbar = $false',
+      '$dlg = New-Object System.Windows.Forms.FolderBrowserDialog',
+      '$dlg.Description = "选择 Cross Threads 导出目录"',
+      '$dlg.ShowNewFolderButton = $true',
+      'if ($env:CROSS_THREADS_INIT_DIR -and (Test-Path -LiteralPath $env:CROSS_THREADS_INIT_DIR -PathType Container)) { $dlg.SelectedPath = $env:CROSS_THREADS_INIT_DIR }',
+      '$res = $dlg.ShowDialog($owner)',
+      '$owner.Dispose()',
+      'if ($res -eq [System.Windows.Forms.DialogResult]::OK -and $dlg.SelectedPath) { [Console]::Out.Write($dlg.SelectedPath) }',
+    ].join('\n');
+    const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
+    const { code, stdout, stderr } = await spawnCapture(
+      'powershell.exe',
+      ['-NoProfile', '-STA', '-WindowStyle', 'Hidden', '-EncodedCommand', encoded],
+      { timeoutMs: 120000, env, windowsHide: true }
+    );
+    const chosen = stdout.trim();
+    if (!chosen) {
+      if (code !== 0 && stderr.trim()) {
+        return { ok: false, cancelled: false, path: '', error: `无法打开目录选择框: ${stderr.trim().slice(0, 160)}` };
+      }
+      return { ok: true, cancelled: true, path: '' };
+    }
+    const safeDir = assertSafeExportDir(chosen, { homeDir });
+    return { ok: true, cancelled: false, path: safeDir };
+  }
+
+  if (process.platform === 'darwin') {
+    const script = [
+      'set initDir to system attribute "CROSS_THREADS_INIT_DIR"',
+      'try',
+      '  if initDir is not "" then',
+      '    set f to choose folder with prompt "选择 Cross Threads 导出目录" default location (POSIX file initDir)',
+      '  else',
+      '    set f to choose folder with prompt "选择 Cross Threads 导出目录"',
+      '  end if',
+      '  return POSIX path of f',
+      'on error number -128',
+      '  return ""',
+      'end try',
+    ].join('\n');
+    const { stdout } = await spawnCapture('osascript', ['-e', script], { timeoutMs: 120000, env });
+    const chosen = stdout.trim();
+    if (!chosen) return { ok: true, cancelled: true, path: '' };
+    const safeDir = assertSafeExportDir(chosen, { homeDir });
+    return { ok: true, cancelled: false, path: safeDir };
+  }
+
+  // Linux desktop (only when DISPLAY or WAYLAND_DISPLAY is available)
+  if (!process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
+    return {
+      ok: false,
+      unsupported: true,
+      cancelled: false,
+      path: '',
+      error: '当前无图形桌面环境，请在下方输入框直接填写目标目录路径。',
+    };
+  }
+
+  const zenity = whichBinary(['zenity']);
+  if (zenity) {
+    const args = ['--file-selection', '--directory', '--title=选择 Cross Threads 导出目录'];
+    if (existingInit) args.push(`--filename=${existingInit.endsWith('/') ? existingInit : `${existingInit}/`}`);
+    const { code, stdout } = await spawnCapture(zenity, args, { timeoutMs: 120000, env });
+    const chosen = stdout.trim();
+    if (code !== 0 || !chosen) return { ok: true, cancelled: true, path: '' };
+    const safeDir = assertSafeExportDir(chosen, { homeDir });
+    return { ok: true, cancelled: false, path: safeDir };
+  }
+
+  const kdialog = whichBinary(['kdialog']);
+  if (kdialog) {
+    const args = ['--getexistingdirectory', existingInit || getHomeDir(), '--title', '选择 Cross Threads 导出目录'];
+    const { code, stdout } = await spawnCapture(kdialog, args, { timeoutMs: 120000, env });
+    const chosen = stdout.trim();
+    if (code !== 0 || !chosen) return { ok: true, cancelled: true, path: '' };
+    const safeDir = assertSafeExportDir(chosen, { homeDir });
+    return { ok: true, cancelled: false, path: safeDir };
+  }
+
+  return {
+    ok: false,
+    unsupported: true,
+    cancelled: false,
+    path: '',
+    error: '未检测到图形目录选择工具（zenity / kdialog），请在输入框直接填写导出目录路径。',
+  };
 }
 
 export async function exportThreadDocument({

@@ -8,6 +8,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 
 import {
+  assertSafeExportDir,
   assertSafeExportPath,
   exportThreadDocument,
   findPdfBrowserBinary,
@@ -17,7 +18,7 @@ import {
   sanitizeExportFilename,
 } from '../src/exporter.mjs';
 import { createCrossThreadsServer } from '../src/server.mjs';
-import { openLocalTarget } from '../src/fileReader.mjs';
+import { buildWindowsOpenSpec, openLocalTarget } from '../src/fileReader.mjs';
 import { ensureSqliteReady } from '../src/sqliteCompat.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -89,6 +90,19 @@ test('sanitizeExportFilename and assertSafeExportPath block unsafe targets and d
       /扩展名必须为 \.md/
     );
 
+    const safeDir = assertSafeExportDir('~/my-exports', { homeDir: tmpRoot });
+    assert.equal(safeDir, path.join(tmpRoot, 'my-exports'));
+    assert.throws(
+      () => assertSafeExportDir(path.join(tmpRoot, '.ssh'), { homeDir: tmpRoot }),
+      /敏感目录/
+    );
+    const dummyFile = path.join(tmpRoot, 'not-a-dir.txt');
+    fs.writeFileSync(dummyFile, 'x', 'utf8');
+    assert.throws(
+      () => assertSafeExportDir(dummyFile, { homeDir: tmpRoot }),
+      /不是文件夹/
+    );
+
     const tildeOut = resolveExportOutputPath({
       format: 'html',
       thread: sampleThread,
@@ -146,6 +160,21 @@ test('formatThreadMarkdown and formatThreadHtml produce clean, XSS-safe, offline
   assert.match(html, /<span class="md-link-pill md-file-pill"/);
   assert.match(html, /print\(&quot;line 22&quot;\)/);
   assert.match(html, /@media print/);
+});
+
+test('buildWindowsOpenSpec keeps Explorer visible and quotes /select target verbatim', () => {
+  const revealFile = buildWindowsOpenSpec('reveal', 'C:\\Users\\demo\\a, b\\report.pdf', false);
+  assert.equal(revealFile.command, 'explorer.exe');
+  assert.deepEqual(revealFile.args, ['/select,"C:\\Users\\demo\\a, b\\report.pdf"']);
+  assert.equal(revealFile.options.windowsHide, false);
+  assert.equal(revealFile.options.windowsVerbatimArguments, true);
+
+  const revealDir = buildWindowsOpenSpec('reveal', 'C:\\Users\\demo\\cross-threads-exports', true);
+  assert.deepEqual(revealDir.args, ['"C:\\Users\\demo\\cross-threads-exports"']);
+  assert.equal(revealDir.options.windowsHide, false);
+
+  const openFile = buildWindowsOpenSpec('open', 'C:\\Users\\demo\\report.pdf', false);
+  assert.equal(openFile.options.windowsHide, false);
 });
 
 test('openLocalTarget blocks untrusted .html files unless explicitly permitted', () => {
@@ -254,15 +283,19 @@ test('in-memory MCP export_thread and app_export_thread export selected turns cl
       'utf8'
     );
 
+    const customExportDir = path.join(tmpRoot, 'custom-dir');
+    const pickedExportDir = path.join(tmpRoot, 'picked-dir');
+
     const server = createCrossThreadsServer({
       dataDir,
-      localOnly: true,
+      localOnly: false,
       indexOptions: {
         agyAppDir,
         agyConfigDir,
         codexDir,
         homeDir: tmpRoot,
         exportDir,
+        pickExportDir: async () => ({ ok: true, cancelled: false, path: pickedExportDir }),
         pdfRenderer: async (_html, pdfPath) => {
           fs.writeFileSync(pdfPath, '%PDF-1.4\n' + '1'.repeat(160) + '\n%%EOF\n', 'ascii');
           return 'test-pdf';
@@ -304,6 +337,53 @@ test('in-memory MCP export_thread and app_export_thread export selected turns cl
       assert.equal(pdfCall.structuredContent.format, 'pdf');
       assert.equal(pdfCall.structuredContent.engine, 'test-pdf');
       assert.ok(fs.existsSync(pdfCall.structuredContent.path));
+
+      // Persisted custom exportDir via app_save_prefs redirects subsequent exports
+      const saveRes = await client.callTool({
+        name: 'app_save_prefs',
+        arguments: { exportDir: customExportDir },
+      });
+      assert.ok(!saveRes.isError);
+      assert.equal(saveRes.structuredContent.exportDir, customExportDir);
+
+      const panelRes = await client.callTool({ name: 'open_threads_panel', arguments: {} });
+      assert.equal(panelRes.structuredContent.exportDir, customExportDir);
+      assert.ok(panelRes.structuredContent.defaultExportDir);
+
+      const customExport = await client.callTool({
+        name: 'app_export_thread',
+        arguments: { source: 'agy', id: 'agy-exp', format: 'markdown' },
+      });
+      assert.ok(!customExport.isError);
+      assert.equal(path.dirname(customExport.structuredContent.path), customExportDir);
+
+      // Native directory picker tool validates and persists selected directory
+      const pickRes = await client.callTool({
+        name: 'app_pick_export_dir',
+        arguments: { save: true },
+      });
+      assert.ok(!pickRes.isError);
+      assert.equal(pickRes.structuredContent.ok, true);
+      assert.equal(pickRes.structuredContent.path, pickedExportDir);
+
+      const pickedExport = await client.callTool({
+        name: 'app_export_thread',
+        arguments: { source: 'agy', id: 'agy-exp', format: 'markdown' },
+      });
+      assert.ok(!pickedExport.isError);
+      assert.equal(path.dirname(pickedExport.structuredContent.path), pickedExportDir);
+
+      // Clearing exportDir resets to default exportDir
+      const resetRes = await client.callTool({
+        name: 'app_save_prefs',
+        arguments: { exportDir: '' },
+      });
+      assert.equal(resetRes.structuredContent.exportDir, '');
+      const defaultExport = await client.callTool({
+        name: 'app_export_thread',
+        arguments: { source: 'agy', id: 'agy-exp', format: 'markdown' },
+      });
+      assert.equal(path.dirname(defaultExport.structuredContent.path), exportDir);
     } finally {
       await client.close();
       await server.close();

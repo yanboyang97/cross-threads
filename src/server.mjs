@@ -7,9 +7,14 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { registerAppResource, registerAppTool, RESOURCE_MIME_TYPE } from '@modelcontextprotocol/ext-apps/server';
 import { z } from 'zod';
 
-import { exportThreadDocument } from './exporter.mjs';
+import {
+  assertSafeExportDir,
+  exportThreadDocument,
+  getDefaultExportDir,
+  pickExportDirectoryDialog,
+} from './exporter.mjs';
 import { formatLinkedFileForAgent, openLocalTarget, readLocalLinkedFile } from './fileReader.mjs';
-import { pathKey, uriToLocalPath } from './paths.mjs';
+import { normalizeFsPath, pathKey, uriToLocalPath } from './paths.mjs';
 import { ensureSqliteReady } from './sqliteCompat.mjs';
 import {
   loadHostCache,
@@ -38,7 +43,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const APP_URI = 'ui://cross-threads/app.html';
-const VERSION = '0.5.0';
+const VERSION = '0.5.3';
 
 function parseCliArgs(argv) {
   const args = { dataDir: '', localOnly: false, smokeTest: false };
@@ -73,7 +78,13 @@ function getPrefsPath(dataDir) {
 
 function loadPrefs(dataDir) {
   const p = getPrefsPath(dataDir);
-  const defaults = { source: 'all', includeCommentary: false, expandedProjects: null, collapsedHosts: [] };
+  const defaults = {
+    source: 'all',
+    includeCommentary: false,
+    expandedProjects: null,
+    collapsedHosts: [],
+    exportDir: '',
+  };
   if (!p || !fs.existsSync(p)) return defaults;
   try {
     const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
@@ -82,19 +93,26 @@ function loadPrefs(dataDir) {
       includeCommentary: Boolean(parsed.includeCommentary),
       expandedProjects: Array.isArray(parsed.expandedProjects) ? parsed.expandedProjects : null,
       collapsedHosts: Array.isArray(parsed.collapsedHosts) ? parsed.collapsedHosts : [],
+      exportDir: typeof parsed.exportDir === 'string' ? parsed.exportDir.trim() : '',
     };
   } catch {
     return defaults;
   }
 }
 
-function savePrefs(dataDir, patch) {
+function savePrefs(dataDir, patch, options = {}) {
   const current = loadPrefs(dataDir);
+  let nextExportDir = current.exportDir;
+  if (typeof patch.exportDir === 'string') {
+    const trimmed = patch.exportDir.trim();
+    nextExportDir = trimmed ? assertSafeExportDir(trimmed, { homeDir: options.homeDir || '' }) : '';
+  }
   const next = {
     source: patch.source === 'agy' || patch.source === 'codex' || patch.source === 'all' ? patch.source : current.source,
     includeCommentary: typeof patch.includeCommentary === 'boolean' ? patch.includeCommentary : current.includeCommentary,
     expandedProjects: Array.isArray(patch.expandedProjects) ? patch.expandedProjects : current.expandedProjects,
     collapsedHosts: Array.isArray(patch.collapsedHosts) ? patch.collapsedHosts : current.collapsedHosts,
+    exportDir: nextExportDir,
   };
   const p = getPrefsPath(dataDir);
   try {
@@ -351,6 +369,13 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
       availableHosts = registry.available;
     }
 
+    const defaultExportDir = normalizeFsPath(
+      getDefaultExportDir({
+        exportDir: indexOptions.exportDir || '',
+        homeDir: indexOptions.homeDir || '',
+      })
+    );
+
     return {
       version: VERSION,
       localOnly,
@@ -360,6 +385,8 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
       includeCommentary: prefs.includeCommentary,
       expandedProjects: prefs.expandedProjects,
       collapsedHosts: prefs.collapsedHosts,
+      exportDir: prefs.exportDir || '',
+      defaultExportDir,
       local: {
         projects: localProjects,
         threads: localThreads,
@@ -498,6 +525,9 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
       exportThreadMeta = data.thread;
     }
 
+    const prefs = loadPrefs(dataDir);
+    const effectiveExportDir = prefs.exportDir || indexOptions.exportDir || '';
+
     const result = await exportThreadDocument({
       thread: exportThreadMeta,
       turns: data.turns || [],
@@ -505,7 +535,7 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
       links: data.links,
       format: args.format || 'markdown',
       outputPath: args.outputPath || '',
-      exportDir: indexOptions.exportDir || '',
+      exportDir: effectiveExportDir,
       homeDir: indexOptions.homeDir || '',
       overwrite: Boolean(args.overwrite),
       includeCommentary: Boolean(effectiveIncludeCommentary),
@@ -1280,20 +1310,74 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
   );
 
   server.registerTool(
+    'app_pick_export_dir',
+    {
+      title: 'App Pick Export Directory',
+      description: 'Internal UI tool to open the native OS folder picker dialog and optionally persist the chosen export directory.',
+      inputSchema: {
+        initialDir: z.string().optional(),
+        save: z.boolean().optional(),
+      },
+      _meta: { ui: { visibility: ['app'] } },
+    },
+    async (args = {}) => {
+      if (localOnly && process.platform !== 'win32' && process.platform !== 'darwin' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY) {
+        return {
+          content: [{ type: 'text', text: 'Headless remote environment: enter export directory manually.' }],
+          structuredContent: {
+            ok: false,
+            unsupported: true,
+            cancelled: false,
+            path: '',
+            error: '当前远端服务器无图形桌面环境，请直接在输入框中填写导出目录路径。',
+          },
+        };
+      }
+      const prefs = loadPrefs(dataDir);
+      const initialDir = (args.initialDir || prefs.exportDir || indexOptions.exportDir || '').trim();
+      const picker = typeof indexOptions.pickExportDir === 'function'
+        ? indexOptions.pickExportDir
+        : pickExportDirectoryDialog;
+      const picked = await picker({ initialDir, homeDir: indexOptions.homeDir || '' });
+      if (picked?.ok && !picked.cancelled && picked.path) {
+        const safeDir = assertSafeExportDir(picked.path, { homeDir: indexOptions.homeDir || '' });
+        if (args.save !== false) {
+          savePrefs(dataDir, { exportDir: safeDir }, indexOptions);
+        }
+        return {
+          content: [{ type: 'text', text: `Selected export directory: ${safeDir}` }],
+          structuredContent: { ok: true, cancelled: false, path: safeDir, exportDir: safeDir },
+        };
+      }
+      return {
+        content: [{ type: 'text', text: picked?.cancelled ? 'Cancelled.' : String(picked?.error || 'Not selected') }],
+        structuredContent: {
+          ok: Boolean(picked?.ok),
+          cancelled: Boolean(picked?.cancelled),
+          unsupported: Boolean(picked?.unsupported),
+          path: '',
+          error: picked?.error || '',
+        },
+      };
+    }
+  );
+
+  server.registerTool(
     'app_save_prefs',
     {
       title: 'App Save Prefs',
-      description: 'Persist sidebar folder expansion, collapsed hosts, and filter preferences.',
+      description: 'Persist sidebar folder expansion, collapsed hosts, export directory, and filter preferences.',
       inputSchema: {
         source: z.enum(['all', 'agy', 'codex']).optional(),
         includeCommentary: z.boolean().optional(),
         expandedProjects: z.array(z.string()).optional(),
         collapsedHosts: z.array(z.string()).optional(),
+        exportDir: z.string().optional(),
       },
       _meta: { ui: { visibility: ['app'] } },
     },
     async (args = {}) => {
-      const saved = savePrefs(dataDir, args);
+      const saved = savePrefs(dataDir, args, indexOptions);
       return { content: [{ type: 'text', text: 'Saved.' }], structuredContent: saved };
     }
   );

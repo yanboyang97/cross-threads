@@ -7,7 +7,10 @@ import { z } from 'zod';
 import { extractThreadLinks, formatThreadLinksSection, getPathDirname } from '../links.mjs';
 import {
   buildReadThreadPointerPrompt,
+  buildReloadMcpCommand,
+  buildReloadMcpPrompt,
   createLatestRequestGuard,
+  isServerVersionStale,
   runGuardedThreadOpen,
 } from './controller.js';
 import { escapeHtml, renderMarkdown } from './markdown.js';
@@ -16,13 +19,14 @@ const GENERAL_KEY = '__general__';
 const INITIAL_SHOW_PER_PROJECT = 10;
 const ToggleAuxPaneResultSchema = z.object({ isError: z.boolean().optional() }).passthrough();
 
-const mcpApp = new App({ name: 'Cross Threads', version: '0.5.0' }, {}, { autoResize: false });
+const mcpApp = new App({ name: 'Cross Threads', version: '0.5.3' }, {}, { autoResize: false });
 const detailReqGuard = createLatestRequestGuard();
 const listReqGuard = createLatestRequestGuard();
 const fileReqGuard = createLatestRequestGuard();
 
 const state = {
-  version: '0.5.0',
+  version: '0.5.3',
+  serverVersion: '',
   localOnly: false,
   localHostname: '',
   local: { projects: [], threads: [], stats: null },
@@ -68,6 +72,9 @@ const state = {
   loadingDetail: false,
   exportMenuOpen: false,
   exportingFormat: '',
+  pickingExportDir: false,
+  exportDir: '',
+  defaultExportDir: '',
   lastExport: null,
 };
 
@@ -78,7 +85,11 @@ const elBrandHostChip = $('brandHostChip');
 const elSourceFilter = $('sourceFilter');
 const elHostsBtn = $('hostsBtn');
 const elHostsBadge = $('hostsBadge');
+const elReloadMcpBtn = $('reloadMcpBtn');
 const elRefreshBtn = $('refreshBtn');
+const elStaleServerBanner = $('staleServerBanner');
+const elStaleServerText = $('staleServerText');
+const elStaleReloadBtn = $('staleReloadBtn');
 const elSearchInput = $('searchInput');
 const elSearchClear = $('searchClear');
 const elTreeScroll = $('treeScroll');
@@ -101,6 +112,12 @@ const elExportMenuWrap = $('exportMenuWrap');
 const elExportBtn = $('exportBtn');
 const elExportMenu = $('exportMenu');
 const elExportMenuScope = $('exportMenuScope');
+const elExportDirBox = $('exportDirBox');
+const elExportBrowseDirBtn = $('exportBrowseDirBtn');
+const elExportProjectDirBtn = $('exportProjectDirBtn');
+const elExportResetDirBtn = $('exportResetDirBtn');
+const elExportDirInput = $('exportDirInput');
+const elExportDirSaveBtn = $('exportDirSaveBtn');
 const elExportResultBar = $('exportResultBar');
 const elCommentaryToggle = $('commentaryToggle');
 const elChatScroll = $('chatScroll');
@@ -122,11 +139,11 @@ const elCloseFileBtn = $('closeFileBtn');
 const elToast = $('toast');
 
 let toastTimer = null;
-function showToast(msg) {
+function showToast(msg, durationMs = 2400) {
   elToast.textContent = msg;
   elToast.classList.add('show');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => elToast.classList.remove('show'), 2400);
+  toastTimer = setTimeout(() => elToast.classList.remove('show'), durationMs);
 }
 
 function formatRelativeTime(ms) {
@@ -329,6 +346,48 @@ function renderTopHeader() {
     elHostsBadge.textContent = cnt > 0 ? String(cnt) : '';
     elHostsBadge.classList.toggle('show', cnt > 0);
   }
+  const stale = isServerVersionStale(state.serverVersion, state.version);
+  elReloadMcpBtn.classList.toggle('is-attention', stale);
+  elStaleServerBanner.classList.toggle('open', stale);
+  if (stale) {
+    elStaleServerText.textContent = `服务端仍在运行 v${state.serverVersion}（已更新到 v${state.version}），需重载 MCP 后新功能生效`;
+  }
+}
+
+async function triggerMcpReload() {
+  const isWindows = /win/i.test(navigator.platform || navigator.userAgent || '');
+  const opts = {
+    localOnly: state.localOnly,
+    isWindows,
+    serverVersion: state.serverVersion,
+    uiVersion: state.version,
+    hostname: state.localHostname,
+  };
+  const cmd = buildReloadMcpCommand(opts);
+  const prompt = buildReloadMcpPrompt(opts);
+
+  if (state.capabilities.message) {
+    try {
+      const res = await mcpApp.sendMessage({
+        role: 'user',
+        content: [{ type: 'text', text: prompt }],
+      });
+      if (!res?.isError) {
+        showToast('已发送一键重载 MCP 指令给当前窗口 Agent，执行完重开侧边栏即可生效', 4800);
+        return;
+      }
+    } catch {
+      // fall through to clipboard fallback
+    }
+  }
+
+  const copied = await copyToClipboard(cmd);
+  showToast(
+    copied
+      ? '已复制官方 MCP 重载命令（粘贴到 Antigravity 终端执行）；或在左侧 Customizations → Cross Threads 关闭再重新打开开关'
+      : '请前往左侧 Skills & Customizations → Cross Threads 将插件关闭再重新打开即可重载 MCP',
+    5500
+  );
 }
 
 function renderProjectGroupsInto(container, projects, threads, { hasQuery, attachedSet }) {
@@ -878,7 +937,7 @@ async function deployHost(host) {
     state.deployingHosts.delete(host.id);
     const sc = res.structuredContent;
     if (sc?.panel) applyPanelPayload(sc.panel);
-    if (sc?.ok) showToast(`✓ 已在 ${host.label} 完成远端插件部署与自检`);
+    if (sc?.ok) showToast(`✓ 已部署到 ${host.label}；若远端窗口已打开，请在远端刷新 MCP 服务后生效`, 4200);
     else showToast(`部署失败: ${(sc?.error || sc?.detail?.smokeOutput || '').slice(0, 80)}`);
   } catch (err) {
     state.deployingHosts.delete(host.id);
@@ -979,33 +1038,160 @@ function updateDetailButtons() {
   }
 }
 
+function syncExportDirControls({ syncInput = true } = {}) {
+  const effectiveDir = state.exportDir || state.defaultExportDir || '';
+  elExportDirInput.placeholder = state.defaultExportDir || '默认导出目录';
+  elExportDirInput.title = effectiveDir || '默认导出目录';
+  if (syncInput && document.activeElement !== elExportDirInput) {
+    elExportDirInput.value = state.exportDir || '';
+  }
+  elExportBrowseDirBtn.style.display = state.localOnly ? 'none' : '';
+  elExportBrowseDirBtn.disabled = state.pickingExportDir;
+  elExportBrowseDirBtn.textContent = state.pickingExportDir ? '选择中…' : '浏览…';
+  elExportResetDirBtn.style.display = state.exportDir ? '' : 'none';
+
+  const curThread = state.detail?.thread;
+  const isSameHostProject = Boolean(
+    curThread?.projectPath && (!curThread.hostId || curThread.hostId === 'local')
+  );
+  elExportProjectDirBtn.style.display = isSameHostProject ? '' : 'none';
+  if (isSameHostProject) {
+    elExportProjectDirBtn.title = `设为当前项目目录: ${curThread.projectPath}`;
+  }
+}
+
+async function saveExportDir(rawDir, { silent = false } = {}) {
+  const trimmed = String(rawDir ?? '').trim();
+  const res = await callTool('app_save_prefs', { exportDir: trimmed });
+  const saved = res?.structuredContent;
+  state.exportDir = typeof saved?.exportDir === 'string' ? saved.exportDir : trimmed;
+  syncExportDirControls({ syncInput: true });
+  if (!silent) {
+    showToast(
+      state.exportDir ? `导出目录已设为: ${state.exportDir}` : '已恢复默认导出目录',
+      3000
+    );
+  }
+  return state.exportDir;
+}
+
+async function pickExportDirNative() {
+  if (state.pickingExportDir) return;
+  state.pickingExportDir = true;
+  syncExportDirControls({ syncInput: false });
+  try {
+    const initialDir = elExportDirInput.value.trim() || state.exportDir || state.defaultExportDir || '';
+    const res = await callTool('app_pick_export_dir', { initialDir, save: true });
+    const sc = res?.structuredContent;
+    if (sc?.ok && !sc.cancelled && sc.path) {
+      state.exportDir = sc.path;
+      syncExportDirControls({ syncInput: true });
+      showToast(`导出目录已设为: ${sc.path}`, 3200);
+    } else if (sc?.error) {
+      showToast(sc.error, 4000);
+    }
+  } catch (err) {
+    const info = classifyExportError(err);
+    showToast(info.isStaleMcp ? info.message : String(err?.message || err), 4500);
+  } finally {
+    state.pickingExportDir = false;
+    syncExportDirControls({ syncInput: false });
+  }
+}
+
 function setExportMenuOpen(open) {
   state.exportMenuOpen = Boolean(open && state.detail && !state.exportingFormat);
   elExportMenu.classList.toggle('open', state.exportMenuOpen);
+  if (state.exportMenuOpen) {
+    syncExportDirControls({ syncInput: true });
+    const rect = elExportBtn.getBoundingClientRect();
+    const spaceRight = window.innerWidth - rect.left;
+    elExportMenu.classList.toggle('align-right', spaceRight < 300 && rect.right > 260);
+  }
   updateDetailButtons();
+}
+
+function classifyExportError(err) {
+  const raw = String(err?.message || err || '未知错误');
+  if (/MCP error 7\b|PERMISSION_DENIED|Unknown tool|not found/i.test(raw)) {
+    return {
+      isStaleMcp: true,
+      message: '当前窗口仍在运行旧版 MCP 服务进程（未加载导出工具），点击右侧「一键重载 MCP」或在左侧 Customizations → Cross Threads 关闭再打开即可生效。',
+    };
+  }
+  return { isStaleMcp: false, message: raw };
 }
 
 function renderExportResultBar() {
   const exp = state.lastExport;
   const activeUid = state.detail?.thread?.uid || '';
   if (!exp || !activeUid || exp.threadUid !== activeUid) {
-    elExportResultBar.classList.remove('open');
+    elExportResultBar.classList.remove('open', 'is-error');
     elExportResultBar.innerHTML = '';
     return;
   }
 
   elExportResultBar.classList.add('open');
+  elExportResultBar.classList.toggle('is-error', Boolean(exp.error));
   elExportResultBar.innerHTML = '';
 
   const info = document.createElement('div');
   info.className = 'export-result-info';
+
+  const actions = document.createElement('div');
+  actions.className = 'export-result-actions';
+
+  if (exp.error) {
+    info.textContent = `导出失败：${exp.error}`;
+    info.title = exp.error;
+    elExportResultBar.appendChild(info);
+
+    if (exp.isStaleMcp) {
+      const reloadBtn = document.createElement('button');
+      reloadBtn.type = 'button';
+      reloadBtn.className = 'btn btn-primary';
+      reloadBtn.textContent = '一键重载 MCP';
+      reloadBtn.addEventListener('click', () => triggerMcpReload());
+      actions.appendChild(reloadBtn);
+    }
+
+    if (exp.format === 'pdf' && /未检测到可用的 PDF 渲染引擎/.test(exp.error)) {
+      const htmlFallbackBtn = document.createElement('button');
+      htmlFallbackBtn.type = 'button';
+      htmlFallbackBtn.className = 'btn btn-primary';
+      htmlFallbackBtn.textContent = '改导出独立 HTML';
+      htmlFallbackBtn.addEventListener('click', () => exportCurrentThread('html'));
+      actions.appendChild(htmlFallbackBtn);
+    }
+
+    const dismissBtn = document.createElement('button');
+    dismissBtn.type = 'button';
+    dismissBtn.className = 'btn btn-ghost';
+    dismissBtn.textContent = '×';
+    dismissBtn.title = '关闭提示';
+    dismissBtn.addEventListener('click', () => {
+      state.lastExport = null;
+      renderExportResultBar();
+    });
+    actions.appendChild(dismissBtn);
+    elExportResultBar.appendChild(actions);
+    return;
+  }
+
   info.title = exp.path;
   const fmtLabel = exp.format === 'markdown' ? 'Markdown' : exp.format.toUpperCase();
   info.textContent = `✓ 已导出 ${fmtLabel}：${exp.filename} (${formatFileSize(exp.size)})`;
   elExportResultBar.appendChild(info);
 
-  const actions = document.createElement('div');
-  actions.className = 'export-result-actions';
+  if (exp.fileUri && exp.format !== 'html') {
+    const agyOpenBtn = document.createElement('button');
+    agyOpenBtn.type = 'button';
+    agyOpenBtn.className = state.localOnly ? 'btn btn-primary' : 'btn';
+    agyOpenBtn.textContent = '在 AGY 打开';
+    agyOpenBtn.title = '在 Antigravity 侧边栏独立标签页中打开';
+    agyOpenBtn.addEventListener('click', () => openFileInAgySidePane(exp.fileUri));
+    actions.appendChild(agyOpenBtn);
+  }
 
   if (!state.localOnly) {
     const openBtn = document.createElement('button');
@@ -1015,8 +1201,9 @@ function renderExportResultBar() {
     openBtn.addEventListener('click', async () => {
       try {
         await callTool('app_open_local_target', { mode: 'open', target: exp.path });
+        showToast('已调用系统默认程序打开');
       } catch (err) {
-        showToast(String(err?.message || err));
+        showToast(String(err?.message || err), 3600);
       }
     });
     actions.appendChild(openBtn);
@@ -1028,8 +1215,9 @@ function renderExportResultBar() {
     revealBtn.addEventListener('click', async () => {
       try {
         await callTool('app_open_local_target', { mode: 'reveal', target: exp.path });
+        showToast('已在文件资源管理器中定位');
       } catch (err) {
-        showToast(String(err?.message || err));
+        showToast(String(err?.message || err), 3600);
       }
     });
     actions.appendChild(revealBtn);
@@ -1067,6 +1255,17 @@ async function exportCurrentThread(format) {
       ? Array.from(state.checkedTurns).sort((a, b) => a - b)
       : undefined;
 
+  // If user typed a custom export directory in the dropdown without clicking Apply, persist it first
+  const draftDir = elExportDirInput.value.trim();
+  if (draftDir !== (state.exportDir || '')) {
+    try {
+      await saveExportDir(draftDir, { silent: true });
+    } catch (err) {
+      showToast(`导出目录无效: ${err?.message || err}`, 4000);
+      return;
+    }
+  }
+
   state.exportMenuOpen = false;
   elExportMenu.classList.remove('open');
   state.exportingFormat = format;
@@ -1094,8 +1293,11 @@ async function exportCurrentThread(format) {
     updateDetailButtons();
   } catch (err) {
     state.exportingFormat = '';
+    const info = classifyExportError(err);
+    state.lastExport = { ok: false, format, error: info.message, isStaleMcp: info.isStaleMcp, threadUid: t.uid };
+    renderExportResultBar();
     updateDetailButtons();
-    showToast('导出失败: ' + (err?.message || err));
+    showToast('导出失败: ' + info.message, 4500);
   }
 }
 
@@ -1326,6 +1528,7 @@ function renderDetail() {
 
 function applyPanelPayload(payload) {
   if (!payload) return;
+  if (typeof payload.version === 'string') state.serverVersion = payload.version;
   if (typeof payload.localOnly === 'boolean') state.localOnly = payload.localOnly;
   if (typeof payload.localHostname === 'string') state.localHostname = payload.localHostname;
   if (payload.local) state.local = payload.local;
@@ -1343,8 +1546,11 @@ function applyPanelPayload(payload) {
     elSearchClear.classList.toggle('show', Boolean(payload.query));
   }
   if (typeof payload.includeCommentary === 'boolean') state.includeCommentary = payload.includeCommentary;
+  if (typeof payload.exportDir === 'string') state.exportDir = payload.exportDir;
+  if (typeof payload.defaultExportDir === 'string') state.defaultExportDir = payload.defaultExportDir;
 
   initPrefsOnce(payload);
+  syncExportDirControls({ syncInput: true });
   renderTopHeader();
   renderTree();
   renderHostsModal();
@@ -2008,6 +2214,9 @@ elSearchClear.addEventListener('click', () => {
   fetchList({ deepSearch: false });
 });
 
+elReloadMcpBtn.addEventListener('click', () => triggerMcpReload());
+elStaleReloadBtn.addEventListener('click', () => triggerMcpReload());
+
 elRefreshBtn.addEventListener('click', async () => {
   await fetchList({ deepSearch: false });
   if (!state.localOnly) {
@@ -2109,10 +2318,55 @@ elExportBtn.addEventListener('click', (ev) => {
 });
 
 elExportMenu.addEventListener('click', (ev) => {
+  ev.stopPropagation();
   const item = ev.target.closest('[data-export-format]');
   if (!item) return;
-  ev.stopPropagation();
   exportCurrentThread(item.dataset.exportFormat);
+});
+
+elExportBrowseDirBtn.addEventListener('click', (ev) => {
+  ev.stopPropagation();
+  pickExportDirNative();
+});
+
+elExportProjectDirBtn.addEventListener('click', async (ev) => {
+  ev.stopPropagation();
+  const projPath = state.detail?.thread?.projectPath || '';
+  if (!projPath) return;
+  try {
+    await saveExportDir(projPath);
+  } catch (err) {
+    showToast('设置失败: ' + (err?.message || err), 3800);
+  }
+});
+
+elExportResetDirBtn.addEventListener('click', async (ev) => {
+  ev.stopPropagation();
+  try {
+    await saveExportDir('');
+  } catch (err) {
+    showToast('恢复默认失败: ' + (err?.message || err), 3800);
+  }
+});
+
+elExportDirSaveBtn.addEventListener('click', async (ev) => {
+  ev.stopPropagation();
+  try {
+    await saveExportDir(elExportDirInput.value);
+  } catch (err) {
+    showToast('导出目录无效: ' + (err?.message || err), 4000);
+  }
+});
+
+elExportDirInput.addEventListener('keydown', async (ev) => {
+  if (ev.key === 'Enter') {
+    ev.preventDefault();
+    try {
+      await saveExportDir(elExportDirInput.value);
+    } catch (err) {
+      showToast('导出目录无效: ' + (err?.message || err), 4000);
+    }
+  }
 });
 
 elClearTrayBtn.addEventListener('click', async () => {

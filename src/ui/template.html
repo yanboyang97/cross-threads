@@ -747,8 +747,9 @@
       position: absolute;
       top: calc(100% + 5px);
       left: 0;
-      min-width: 224px;
-      padding: 5px;
+      min-width: 280px;
+      max-width: min(330px, calc(100vw - 24px));
+      padding: 6px;
       border-radius: 10px;
       background: var(--bg-1);
       border: 1px solid var(--bd-1);
@@ -757,6 +758,7 @@
       flex-direction: column;
       gap: 2px;
     }
+    .export-menu.align-right { left: auto; right: 0; }
     .export-menu.open { display: flex; }
     .export-menu-head {
       padding: 4px 8px 6px;
@@ -764,6 +766,67 @@
       color: var(--fg-3);
       border-bottom: 1px solid var(--bd-2);
       margin-bottom: 3px;
+    }
+    .export-dir-box {
+      margin-top: 4px;
+      padding: 7px 6px 4px;
+      border-top: 1px solid var(--bd-2);
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .export-dir-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 10.5px;
+      color: var(--fg-3);
+    }
+    .export-dir-quick {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .export-dir-link {
+      border: none;
+      background: transparent;
+      color: var(--accent);
+      font-size: 10.5px;
+      font-family: inherit;
+      cursor: pointer;
+      padding: 1px 4px;
+      border-radius: 4px;
+    }
+    .export-dir-link:hover:not(:disabled) { background: var(--accent-soft); }
+    .export-dir-link:disabled { opacity: 0.45; cursor: not-allowed; }
+    .export-dir-row {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .export-dir-input {
+      flex: 1;
+      min-width: 0;
+      height: 25px;
+      padding: 0 7px;
+      border-radius: 6px;
+      border: 1px solid var(--bd-1);
+      background: var(--bg-2);
+      color: var(--fg-1);
+      font-family: var(--mono);
+      font-size: 11px;
+      outline: none;
+    }
+    .export-dir-input:focus {
+      border-color: var(--accent);
+      background: var(--bg-1);
+    }
+    .export-dir-save {
+      height: 25px;
+      padding: 0 8px;
+      font-size: 11px;
+      flex-shrink: 0;
     }
     .export-menu-item {
       display: flex;
@@ -799,12 +862,22 @@
       flex-shrink: 0;
     }
     .export-result-bar.open { display: flex; }
+    .export-result-bar.is-error {
+      background: rgba(220, 38, 38, 0.1);
+      color: var(--fg-1);
+    }
     .export-result-info {
       flex: 1;
       min-width: 160px;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
+    }
+    .export-result-bar.is-error .export-result-info {
+      white-space: normal;
+      overflow: visible;
+      text-overflow: clip;
+      line-height: 1.45;
     }
     .export-result-actions {
       display: inline-flex;
@@ -1417,6 +1490,26 @@
       box-shadow: 0 4px 16px rgba(0, 0, 0, 0.22);
     }
     .toast.show { opacity: 0.96; }
+
+    .stale-banner {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 7px 11px;
+      background: rgba(245, 158, 11, 0.14);
+      border-bottom: 1px solid rgba(245, 158, 11, 0.35);
+      font-size: 11.5px;
+      color: var(--fg-1);
+      flex-shrink: 0;
+    }
+    .stale-banner.open { display: flex; }
+    .stale-banner-text { flex: 1; min-width: 0; line-height: 1.4; }
+    .stale-banner .btn { padding: 2px 8px; font-size: 11px; flex-shrink: 0; }
+    .icon-btn.is-attention {
+      color: #d97706;
+      background: rgba(245, 158, 11, 0.14);
+    }
   </style>
 </head>
 <body>
@@ -1446,6 +1539,11 @@
               </svg>
               <span class="icon-badge" id="hostsBadge"></span>
             </button>
+            <button class="icon-btn" id="reloadMcpBtn" title="一键重载当前窗口的 Cross Threads MCP 服务（插件更新后生效）">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M9.2 2L4.2 8.6h4L6.8 14l5-6.6h-4L9.2 2z"/>
+              </svg>
+            </button>
             <button class="icon-btn" id="refreshBtn" title="刷新本地与已接入远端主机">
               <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M13.5 8a5.5 5.5 0 1 1-1.3-3.55"/>
@@ -1464,6 +1562,11 @@
             <input type="text" class="search-input" id="searchInput" placeholder="搜索对话，回车搜正文…" autocomplete="off" />
             <button type="button" class="search-clear" id="searchClear" title="清空搜索">×</button>
           </div>
+        </div>
+
+        <div class="stale-banner" id="staleServerBanner">
+          <div class="stale-banner-text" id="staleServerText"></div>
+          <button type="button" class="btn btn-primary" id="staleReloadBtn">一键重载 MCP</button>
         </div>
 
         <div class="tree-scroll" id="treeScroll">
@@ -1524,6 +1627,20 @@
                     <span class="export-item-title">PDF 文档 (.pdf)</span>
                     <span class="export-item-sub">A4 打印排版，含公式与代码自动换行</span>
                   </button>
+                  <div class="export-dir-box" id="exportDirBox">
+                    <div class="export-dir-top">
+                      <span>导出目录</span>
+                      <div class="export-dir-quick">
+                        <button type="button" class="export-dir-link" id="exportBrowseDirBtn" title="打开系统文件夹选择对话框">浏览…</button>
+                        <button type="button" class="export-dir-link" id="exportProjectDirBtn" title="导出到当前对话所属的项目目录" style="display:none">当前项目</button>
+                        <button type="button" class="export-dir-link" id="exportResetDirBtn" title="恢复为默认导出目录" style="display:none">默认</button>
+                      </div>
+                    </div>
+                    <div class="export-dir-row">
+                      <input type="text" class="export-dir-input" id="exportDirInput" placeholder="默认导出目录" autocomplete="off" spellcheck="false" />
+                      <button type="button" class="btn export-dir-save" id="exportDirSaveBtn">应用</button>
+                    </div>
+                  </div>
                 </div>
               </div>
               <label class="toggle-pill" title="展开模型中间过程说明与工具调用记录">
