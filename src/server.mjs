@@ -16,12 +16,13 @@ import {
 import {
   formatLinkedFileForAgent,
   isSafeAllowedReadRoot,
-  openLocalTarget,
-  readLocalLinkedFile,
+  openLocalTargetAsync,
+  readLocalLinkedFileAsync,
 } from './fileReader.mjs';
 import { normalizeFsPath, pathKey, uriToLocalPath } from './paths.mjs';
 import { ensureSqliteReady } from './sqliteCompat.mjs';
 import {
+  atomicWriteJsonFile,
   loadHostCache,
   loadHostRegistry,
   removeManagedHost,
@@ -49,14 +50,16 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const APP_URI = 'ui://cross-threads/app.html';
-const VERSION = '0.5.4';
+const VERSION = '0.5.5';
 
 function parseCliArgs(argv) {
-  const args = { dataDir: '', localOnly: false, smokeTest: false, allowedDirs: [] };
+  const args = { dataDir: '', localOnly: false, noAppTools: false, smokeTest: false, allowedDirs: [] };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--local-only') {
       args.localOnly = true;
+    } else if (a === '--no-app-tools') {
+      args.noAppTools = true;
     } else if (a === '--smoke-test') {
       args.smokeTest = true;
     } else if (a.startsWith('--data_dir=')) {
@@ -152,7 +155,12 @@ function loadPrefs(dataDir, options = {}) {
       allowedReadDirs: sanitizeAllowedReadDirsMap(parsed.allowedReadDirs, options),
     };
   } catch {
-    return defaults;
+    // Preserve corrupt prefs.json as a backup instead of silently wiping user settings
+    try {
+      const bak = `${p}.corrupt.${Date.now()}`;
+      if (!fs.existsSync(bak)) fs.copyFileSync(p, bak);
+    } catch {}
+    return { ...defaults, _corrupt: true };
   }
 }
 
@@ -176,12 +184,7 @@ function savePrefs(dataDir, patch, options = {}) {
     allowedReadDirs: nextAllowedReadDirs,
   };
   const p = getPrefsPath(dataDir);
-  try {
-    fs.mkdirSync(path.dirname(p), { recursive: true });
-    fs.writeFileSync(p, JSON.stringify(next, null, 2), 'utf8');
-  } catch {
-    // non-fatal
-  }
+  atomicWriteJsonFile(p, JSON.stringify(next, null, 2));
   return next;
 }
 
@@ -202,7 +205,7 @@ function loadAppHtml() {
 }
 
 function compactThreadForTree(t, hostId = 'local', hostLabel = '本机') {
-  return {
+  const out = {
     uid: t.uid,
     hostId: t.hostId || hostId,
     hostLabel: t.hostLabel || hostLabel,
@@ -220,6 +223,17 @@ function compactThreadForTree(t, hostId = 'local', hostLabel = '本机') {
     matchType: t.matchType || '',
     snippet: t.snippet ? t.snippet.slice(0, 180) : '',
   };
+  if (Number.isInteger(t.matchedTurnIndex)) {
+    out.matchedTurnIndex = t.matchedTurnIndex;
+  }
+  return out;
+}
+
+function sanitizeHostForExposure(h) {
+  if (!h || typeof h !== 'object') return h;
+  // Never leak raw proxyCommand (which may embed tokens or internal commands) to model-visible outputs
+  const { proxyCommand, ...safe } = h;
+  return safe;
 }
 
 function decorateLocalProjects(projects) {
@@ -262,11 +276,12 @@ function parseThreadIdentifier(args = {}) {
       source = source || after.slice(0, colon);
       id = after.slice(colon + 1);
     }
-  } else if (!source && id.includes(':')) {
+  } else if (id.includes(':')) {
     const colon = id.indexOf(':');
-    const maybeSrc = id.slice(0, colon);
+    const maybeSrc = id.slice(0, colon).toLowerCase();
     if (maybeSrc === 'agy' || maybeSrc === 'codex') {
-      source = maybeSrc;
+      // Always strip matching `agy:` / `codex:` prefix even when `source` is explicitly provided
+      source = source || maybeSrc;
       id = id.slice(colon + 1);
     }
   }
@@ -274,11 +289,18 @@ function parseThreadIdentifier(args = {}) {
   return { host, source, id };
 }
 
-function collectCachedRemoteData(dataDir, { source = 'all', query = '', hostFilter = '' } = {}, options = {}) {
+function collectCachedRemoteData(
+  dataDir,
+  { source = 'all', query = '', hostFilter = '', project = '', includeArchived = false, maxThreads = 150 } = {},
+  options = {}
+) {
   const reg = loadHostRegistry(dataDir, options);
   const enabledHosts = reg.hosts.filter((h) => h.enabled);
   const remoteGroups = [];
   const qLower = (query || '').trim().toLowerCase();
+  const projRaw = (project || '').trim();
+  const projFilterActive = Boolean(projRaw && projRaw !== 'all' && projRaw !== '*');
+  const projLower = projRaw.toLowerCase();
 
   for (const h of enabledHosts) {
     if (hostFilter && hostFilter !== 'all') {
@@ -286,15 +308,28 @@ function collectCachedRemoteData(dataDir, { source = 'all', query = '', hostFilt
       const hit =
         h.id.toLowerCase() === hf ||
         h.sshAlias.toLowerCase() === hf ||
-        h.label.toLowerCase() === hf ||
-        (h.aliases || []).some((a) => a.toLowerCase() === hf);
+        (h.aliases || []).some((a) => a.toLowerCase() === hf) ||
+        h.label.toLowerCase() === hf;
       if (!hit) continue;
     }
 
     const cached = loadHostCache(dataDir, h.id);
     let threads = cached?.threads || [];
+    if (!includeArchived) {
+      threads = threads.filter((t) => !t.archived);
+    }
     if (source !== 'all') {
       threads = threads.filter((t) => t.source === source);
+    }
+    if (projFilterActive) {
+      const matchedProjKey = matchProjectKey(cached?.projects || [], projRaw);
+      threads = threads.filter((t) => {
+        if (matchedProjKey && t.projectKey === matchedProjKey) return true;
+        return (
+          (t.projectName || '').toLowerCase().includes(projLower) ||
+          (t.projectPath || '').toLowerCase().includes(projLower)
+        );
+      });
     }
     if (qLower) {
       threads = threads.filter(
@@ -305,6 +340,7 @@ function collectCachedRemoteData(dataDir, { source = 'all', query = '', hostFilt
           (t.id || '').toLowerCase().includes(qLower)
       );
     }
+    const sliced = maxThreads > 0 ? threads.slice(0, maxThreads) : threads;
     remoteGroups.push({
       host: {
         id: h.id,
@@ -323,7 +359,8 @@ function collectCachedRemoteData(dataDir, { source = 'all', query = '', hostFilt
         hasCache: Boolean(cached),
       },
       projects: cached?.projects || [],
-      threads: threads.slice(0, 80).map((t) => compactThreadForTree(t, h.id, h.label)),
+      threads: sliced.map((t) => compactThreadForTree(t, h.id, h.label)),
+      totalCachedThreads: threads.length,
       stats: cached?.stats || null,
     });
   }
@@ -367,7 +404,7 @@ function summarizeThreadsText(threads, label = '') {
   return `${header}\n${lines.join('\n')}`;
 }
 
-export function createCrossThreadsServer({ dataDir = '', localOnly = false, indexOptions = {} } = {}) {
+export function createCrossThreadsServer({ dataDir = '', localOnly = false, noAppTools = false, indexOptions = {} } = {}) {
   const server = new McpServer(
     {
       name: 'cross-threads',
@@ -385,16 +422,68 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
   const pluginRootDir = resolvePluginRootDir();
   const sessionExportedHtmlPaths = new Set();
 
-  async function detectWorkspaceProjectKey(projects) {
+  // Short-TTL (2s) caches so repeated linked-file / resource reads do not rebuild SQLite indexes synchronously
+  const localIndexCache = new Map();
+  function getCachedLocalIndex(opts = {}) {
+    const key = `${opts.source || 'all'}|${Boolean(opts.includeArchived)}|${Boolean(opts.includeSubagents)}`;
+    const cached = localIndexCache.get(key);
+    if (cached && Date.now() - cached.at < 2000) {
+      return cached.value;
+    }
+    const value = buildUnifiedIndex({ ...indexOptions, ...opts });
+    localIndexCache.set(key, { at: Date.now(), value });
+    return value;
+  }
+
+  let cachedClientRoots = { at: 0, roots: [] };
+  async function getClientRootsFast() {
+    if (Date.now() - cachedClientRoots.at < 5000) {
+      return cachedClientRoots.roots;
+    }
     try {
       const caps = server.server.getClientCapabilities?.();
-      if (caps?.roots) {
-        const res = await server.server.listRoots();
-        for (const r of res?.roots || []) {
-          const lp = uriToLocalPath(r.uri || '');
-          const matched = matchProjectKey(projects, lp);
-          if (matched) return matched;
-        }
+      if (!caps?.roots) return [];
+      const res = await Promise.race([
+        server.server.listRoots(),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('listRoots timeout')), 2500)),
+      ]);
+      const roots = Array.isArray(res?.roots) ? res.roots : [];
+      cachedClientRoots = { at: Date.now(), roots };
+      return roots;
+    } catch {
+      return cachedClientRoots.roots || [];
+    }
+  }
+
+  const BROAD_AD_HOC_DIR_NAMES = new Set([
+    'desktop',
+    'documents',
+    'downloads',
+    'pictures',
+    'videos',
+    'music',
+    'onedrive',
+    'dropbox',
+    'icloud',
+  ]);
+
+  function isSafeAutoProjectReadRoot(proj, homeDir) {
+    if (!proj?.path) return false;
+    if (!isSafeAllowedReadRoot(proj.path, { homeDir, allowGeminiBrain: true })) return false;
+    if (proj.isAdHoc) {
+      const base = path.basename(proj.path).toLowerCase();
+      if (BROAD_AD_HOC_DIR_NAMES.has(base)) return false;
+    }
+    return true;
+  }
+
+  async function detectWorkspaceProjectKey(projects) {
+    try {
+      const roots = await getClientRootsFast();
+      for (const r of roots) {
+        const lp = uriToLocalPath(r.uri || '');
+        const matched = matchProjectKey(projects, lp);
+        if (matched) return matched;
       }
     } catch {
       // ignore
@@ -407,6 +496,11 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
     const effectiveSource = args.source || prefs.source || 'all';
     const query = (args.query || '').trim();
     const limit = args.limit || 200;
+    const hostScanOffsets = args.hostScanOffsets && typeof args.hostScanOffsets === 'object' ? args.hostScanOffsets : null;
+    const localScanOffset =
+      hostScanOffsets && Number.isInteger(hostScanOffsets.local)
+        ? Math.max(0, hostScanOffsets.local)
+        : Math.max(0, Number(args.scanOffset) || 0);
 
     const localResult = query && args.deepSearch
       ? searchUnifiedThreads(
@@ -415,7 +509,9 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
             source: effectiveSource,
             query,
             limit,
-            scanOffset: args.scanOffset || 0,
+            scanOffset: localScanOffset,
+            metaOffset: Math.max(0, Number(args.metaOffset) || 0),
+            skipMetadata: Boolean(args.skipMetadata),
             scanLimit: args.scanLimit || 50,
           },
           indexOptions
@@ -432,12 +528,12 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
     if (!localOnly) {
       const { registry, remoteGroups: rgs } = collectCachedRemoteData(
         dataDir,
-        { source: effectiveSource, query },
+        { source: effectiveSource, query, maxThreads: 160 },
         indexOptions
       );
       remoteGroups = rgs;
-      managedHosts = registry.hosts;
-      availableHosts = registry.available;
+      managedHosts = (registry.hosts || []).map(sanitizeHostForExposure);
+      availableHosts = (registry.available || []).map(sanitizeHostForExposure);
     }
 
     const defaultExportDir = normalizeFsPath(
@@ -447,15 +543,25 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
       })
     );
 
+    const localCov = localResult.coverage || null;
+    const nextHostScanOffsets = {};
+    if (localCov?.hasMoreContent && Number.isInteger(localCov.nextScanOffset)) {
+      nextHostScanOffsets.local = localCov.nextScanOffset;
+    }
+
     const searchMeta = query
       ? {
           query,
           deepSearch: Boolean(args.deepSearch),
-          localCoverage: localResult.coverage || null,
+          localCoverage: localCov,
           remoteCoverage: [],
           failedHosts: [],
-          hasMoreContent: Boolean(localResult.coverage?.hasMoreContent),
-          nextScanOffset: localResult.coverage?.nextScanOffset ?? null,
+          hasMoreMetadata: Boolean(localCov?.hasMoreMetadata),
+          nextMetaOffset: localCov?.nextMetaOffset ?? null,
+          hasMoreContent: Boolean(localCov?.hasMoreContent),
+          nextScanOffset: localCov?.nextScanOffset ?? null,
+          nextHostScanOffsets,
+          nextScanRequiresSkipMetadata: Boolean(localCov?.nextScanRequiresSkipMetadata),
         }
       : null;
 
@@ -475,6 +581,7 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
         projects: localProjects,
         threads: localThreads,
         stats: localResult.stats,
+        errors: localResult.errors || {},
       },
       remoteGroups,
       managedHosts,
@@ -524,29 +631,22 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
 
     // Active MCP client workspace roots
     try {
-      const caps = server.server.getClientCapabilities?.();
-      if (caps?.roots) {
-        const res = await server.server.listRoots();
-        for (const r of res?.roots || []) {
-          const lp = uriToLocalPath(r.uri || '');
-          if (lp && isSafeAllowedReadRoot(lp, { homeDir, allowGeminiBrain: true })) {
-            addRoot(lp);
-          }
+      const clientRoots = await getClientRootsFast();
+      for (const r of clientRoots) {
+        const lp = uriToLocalPath(r.uri || '');
+        if (lp && isSafeAllowedReadRoot(lp, { homeDir, allowGeminiBrain: true })) {
+          addRoot(lp);
         }
       }
     } catch {
       // ignore
     }
 
-    // Indexed local AGY + Codex project directories
+    // Indexed local AGY + Codex project directories (excluding broad ad-hoc folders like Desktop/Documents)
     try {
-      const idx = buildUnifiedIndex({
-        ...indexOptions,
-        includeArchived: true,
-        includeSubagents: true,
-      });
+      const idx = getCachedLocalIndex({ includeArchived: true, includeSubagents: true });
       for (const p of idx.projects || []) {
-        if (p?.path && isSafeAllowedReadRoot(p.path, { homeDir, allowGeminiBrain: true })) {
+        if (isSafeAutoProjectReadRoot(p, homeDir)) {
           addRoot(p.path);
         }
       }
@@ -605,8 +705,7 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
           }
         } else {
           try {
-            const idx = buildUnifiedIndex({
-              ...indexOptions,
+            const idx = getCachedLocalIndex({
               source: parsed.source || 'all',
               includeArchived: true,
               includeSubagents: true,
@@ -644,14 +743,14 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
     }
 
     const allowedRoots = enforceAllowedRoots ? await buildAllowedReadRootsForHost(null) : [];
-    return readLocalLinkedFile({
+    return await readLocalLinkedFileAsync({
       ...commonParams,
       allowedRoots,
       homeDir: indexOptions.homeDir || '',
     });
   }
 
-  async function resolveAndExportThread(args = {}) {
+  async function resolveAndExportThread(args = {}, { isModelCall = false } = {}) {
     const parsed = parseThreadIdentifier(args);
     const hasExplicitTurns = Array.isArray(args.turnIndices) && args.turnIndices.length > 0;
     const effectiveIncludeCommentary =
@@ -700,7 +799,14 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
 
     const prefs = loadPrefs(dataDir, indexOptions);
     const effectiveExportDir = prefs.exportDir || indexOptions.exportDir || '';
+    const resolvedBaseExportDir = getDefaultExportDir({
+      exportDir: effectiveExportDir,
+      homeDir: indexOptions.homeDir || '',
+    });
 
+    // Security boundary: model-visible `export_thread` is strictly confined inside the configured export
+    // directory and NEVER allowed to overwrite existing files (preventing persistent prompt injection into
+    // AGENTS.md / GEMINI.md / SKILL.md / AGY brain artifacts).
     const result = await exportThreadDocument({
       thread: exportThreadMeta,
       turns: data.turns || [],
@@ -710,7 +816,8 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
       outputPath: args.outputPath || '',
       exportDir: effectiveExportDir,
       homeDir: indexOptions.homeDir || '',
-      overwrite: Boolean(args.overwrite),
+      overwrite: isModelCall ? false : Boolean(args.overwrite),
+      confineToDir: isModelCall ? resolvedBaseExportDir : '',
       includeCommentary: Boolean(effectiveIncludeCommentary),
       totalTurns: data.totalTurns,
       appHtml: loadAppHtml(),
@@ -778,7 +885,7 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
         query: z.string().optional().describe('Optional keyword to filter conversations.'),
         limit: z.number().int().min(1).max(200).optional().describe('Maximum local threads to include (default 200).'),
       },
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: !localOnly },
       _meta: {
         ui: { resourceUri: APP_URI, visibility: ['app', 'model'] },
         'com.google.antigravity/ui': {
@@ -858,7 +965,7 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
     {
       title: 'List Cross-Tool Conversations',
       description:
-        'List conversations from both Antigravity 2.0 (agy) and Codex Desktop (codex), across local and enabled SSH remote hosts.',
+        'List conversations from both Antigravity 2.0 (agy) and Codex Desktop (codex), across local and enabled SSH remote hosts. Supports pagination via offset/limit.',
       inputSchema: {
         host: z.string().optional().describe('Optional host filter: "all" (default), "local", or SSH alias/label (e.g. "gpu-server", "dev-box").'),
         project: z.string().optional().describe('Project name, alias, or folder path.'),
@@ -866,18 +973,25 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
         query: z.string().optional().describe('Keyword to filter titles and previews.'),
         includeArchived: z.boolean().optional(),
         includeSubagents: z.boolean().optional(),
+        offset: z.number().int().min(0).optional().describe('Pagination offset into matching threads (default 0).'),
         limit: z.number().int().min(1).max(150).optional().describe('Max number of threads to return (default 40).'),
       },
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: !localOnly },
     },
     async (args = {}) => {
       const hostFilter = (args.host || 'all').trim();
       const limit = args.limit || 40;
+      const offset = Math.max(0, Number(args.offset) || 0);
       const combined = [];
+      const warnings = [];
 
       if (hostFilter === 'all' || hostFilter === 'local') {
-        const localRes = listUnifiedThreads({ ...args, limit }, indexOptions);
+        // Fetch enough local threads to cover offset + limit cleanly before merging with remotes
+        const localRes = listUnifiedThreads({ ...args, offset: 0, limit: Math.min(offset + limit, 500) }, indexOptions);
         combined.push(...localRes.threads.map((t) => compactThreadForTree(t, 'local', '本机')));
+        for (const [src, msg] of Object.entries(localRes.errors || {})) {
+          warnings.push(`本机 ${src} 读取失败: ${msg}`);
+        }
       }
 
       if (!localOnly && hostFilter !== 'local') {
@@ -889,34 +1003,48 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
           }
           if (!loadHostCache(dataDir, h.id)) {
             const syncFn = indexOptions.syncRemoteHost || syncRemoteHost;
-            await syncFn(h, { dataDir, includeArchived: Boolean(args.includeArchived), indexOptions });
+            const syncRes = await syncFn(h, { dataDir, includeArchived: Boolean(args.includeArchived), indexOptions });
+            if (!syncRes?.ok) {
+              warnings.push(`远端主机 ${h.label} 自动同步失败: ${syncRes?.error || '未知错误'}`);
+            }
           }
         }
+        // Filter the FULL cached thread list per remote host BEFORE slicing so older projects are never dropped
         const { remoteGroups } = collectCachedRemoteData(
           dataDir,
-          { source: args.source || 'all', query: args.query || '', hostFilter },
+          {
+            source: args.source || 'all',
+            query: args.query || '',
+            project: args.project || '',
+            includeArchived: Boolean(args.includeArchived),
+            hostFilter,
+            maxThreads: 0,
+          },
           indexOptions
         );
-        const projLower = (args.project || '').trim().toLowerCase();
         for (const g of remoteGroups) {
-          for (const t of g.threads) {
-            if (projLower) {
-              const hit =
-                (t.projectName || '').toLowerCase().includes(projLower) ||
-                (t.projectPath || '').toLowerCase().includes(projLower);
-              if (!hit) continue;
-            }
-            combined.push(t);
-          }
+          combined.push(...g.threads);
         }
       }
 
       combined.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-      const sliced = combined.slice(0, limit);
+      const sliced = combined.slice(offset, offset + limit);
+      const hasMore = offset + sliced.length < combined.length;
+      const textParts = [summarizeThreadsText(sliced)];
+      if (hasMore) {
+        textParts.push(`提示：共匹配 ${combined.length} 条，当前展示第 ${offset + 1}–${offset + sliced.length} 条，可传入 offset=${offset + sliced.length} 翻页。`);
+      }
+      if (warnings.length) {
+        textParts.push(`⚠ 注意：\n${warnings.map((w) => `- ${w}`).join('\n')}`);
+      }
       return {
-        content: [{ type: 'text', text: summarizeThreadsText(sliced) }],
+        content: [{ type: 'text', text: textParts.join('\n\n') }],
         structuredContent: {
           totalMatching: combined.length,
+          offset,
+          hasMore,
+          nextOffset: hasMore ? offset + sliced.length : null,
+          warnings,
           threads: sliced,
         },
       };
@@ -929,7 +1057,7 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
     {
       title: 'Search Cross-Tool Conversations',
       description:
-        'Search 100% of titles/previews/summaries plus paged message contents across Antigravity 2.0 and Codex Desktop conversations (local and enabled SSH remote hosts). Reports exact scanned coverage, any failed SSH hosts, and nextScanOffset to continue scanning older conversation bodies.',
+        'Search 100% of titles/previews/summaries plus paged message contents across Antigravity 2.0 and Codex Desktop conversations (local and enabled SSH remote hosts). Reports exact scanned coverage, any failed SSH hosts, and per-host cursors to continue scanning older conversation bodies.',
       inputSchema: {
         query: z.string().min(1).describe('Search keyword or phrase.'),
         host: z.string().optional().describe('Optional host scope: "all" (default), "local", or enabled SSH host alias/label (e.g. "gpu-server").'),
@@ -938,23 +1066,32 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
         includeArchived: z.boolean().optional().describe('Include archived conversations in search.'),
         limit: z.number().int().min(1).max(60).optional(),
         scanOffset: z.number().int().min(0).optional().describe('Body-scan pagination offset into older non-title-matched threads (default 0).'),
+        hostScanOffsets: z.record(z.number().int().min(0)).optional().describe('Optional per-host body-scan offsets map (e.g. {"local": 50, "user@host:22": 35}) to advance each host independently.'),
+        metaOffset: z.number().int().min(0).optional().describe('Pagination offset into metadata/title matches when metadata hits exceed limit.'),
+        skipMetadata: z.boolean().optional().describe('Skip metadata/title hits and scan conversation bodies starting at scanOffset.'),
         scanLimit: z.number().int().min(5).max(200).optional().describe('Max conversation bodies to scan per host in this call (default 50 local / 35 remote).'),
       },
-      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: !localOnly },
     },
     async (args) => {
       const hostFilter = (args.host || 'all').trim();
       const limit = args.limit || 20;
-      const scanOffset = Math.max(0, Number(args.scanOffset) || 0);
+      const defaultScanOffset = Math.max(0, Number(args.scanOffset) || 0);
+      const hostScanOffsets = args.hostScanOffsets && typeof args.hostScanOffsets === 'object' ? args.hostScanOffsets : {};
+      const metaOffset = Math.max(0, Number(args.metaOffset) || 0);
+      const skipMetadata = Boolean(args.skipMetadata);
       const matches = [];
       const hostCoverage = [];
       const failedHosts = [];
 
       if (hostFilter === 'all' || hostFilter === 'local') {
+        const localOffset = Number.isInteger(hostScanOffsets.local) ? Math.max(0, hostScanOffsets.local) : defaultScanOffset;
         const localRes = searchUnifiedThreads(
           {
             ...args,
-            scanOffset,
+            scanOffset: localOffset,
+            metaOffset,
+            skipMetadata,
             scanLimit: args.scanLimit || 50,
           },
           indexOptions
@@ -986,13 +1123,18 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
         const remoteOutcomes = await Promise.all(
           targets.map(async (h) => {
             try {
+              const rOffset = Number.isInteger(hostScanOffsets[h.id])
+                ? Math.max(0, hostScanOffsets[h.id])
+                : defaultScanOffset;
               const res = await searchRemoteFn(h, {
                 query: args.query,
                 project: args.project || '',
                 source: args.source || 'all',
                 includeArchived: Boolean(args.includeArchived),
                 limit: Math.min(limit, 30),
-                scanOffset,
+                scanOffset: rOffset,
+                metaOffset,
+                skipMetadata,
                 scanLimit: args.scanLimit ? Math.min(args.scanLimit, 150) : 35,
               });
               const threads = Array.isArray(res) ? res : (res?.threads || []);
@@ -1036,11 +1178,39 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
         }
       }
 
+      // Merge matches fairly across local & remote by match type (metadata first) then recency BEFORE slicing
+      matches.sort((a, b) => {
+        const ma = a.matchType === 'metadata' ? 0 : 1;
+        const mb = b.matchType === 'metadata' ? 0 : 1;
+        if (ma !== mb) return ma - mb;
+        return (b.updatedAt || 0) - (a.updatedAt || 0);
+      });
       const sliced = matches.slice(0, limit);
+      const droppedByGlobalLimit = matches.length - sliced.length;
+
+      const hasMoreMetadata = hostCoverage.some((c) => c.ok && c.hasMoreMetadata);
+      const nextMetaOffsets = hostCoverage
+        .filter((c) => c.ok && c.hasMoreMetadata && Number.isInteger(c.nextMetaOffset))
+        .map((c) => c.nextMetaOffset);
+      const nextMetaOffset = nextMetaOffsets.length ? Math.min(...nextMetaOffsets) : null;
+
       const hasMoreContent = hostCoverage.some((c) => c.ok && c.hasMoreContent);
-      const nextOffsets = hostCoverage
-        .filter((c) => c.ok && c.hasMoreContent && Number.isInteger(c.nextScanOffset))
-        .map((c) => c.nextScanOffset);
+      const nextHostScanOffsets = {};
+      const nextOffsets = [];
+      let nextScanRequiresSkipMetadata = false;
+      for (const c of hostCoverage) {
+        if (c.ok && c.hasMoreContent && Number.isInteger(c.nextScanOffset)) {
+          nextHostScanOffsets[c.hostId] = c.nextScanOffset;
+          nextOffsets.push(c.nextScanOffset);
+          if (c.nextScanRequiresSkipMetadata) nextScanRequiresSkipMetadata = true;
+        } else if (c.ok && Number.isInteger(c.contentScannedThrough)) {
+          nextHostScanOffsets[c.hostId] = c.contentScannedThrough;
+        } else if (!c.ok) {
+          nextHostScanOffsets[c.hostId] = Number.isInteger(hostScanOffsets[c.hostId])
+            ? hostScanOffsets[c.hostId]
+            : defaultScanOffset;
+        }
+      }
       const nextScanOffset = nextOffsets.length ? Math.min(...nextOffsets) : null;
 
       const scopeLines = hostCoverage.map((c) => {
@@ -1061,13 +1231,15 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
       const resultLines = sliced.map((t) => {
         const src = t.source === 'agy' ? 'AGY' : 'Codex';
         const where = t.hostId && t.hostId !== 'local' ? `@${t.hostLabel}` : '';
-        return `- [${src}${where}] ${t.title} (${t.projectName}) | ID: ${t.uid || `${t.source}:${t.id}`}\n  命中: ${t.snippet || t.title}`;
+        const turnTag = Number.isInteger(t.matchedTurnIndex) ? ` | 命中Turn#${t.matchedTurnIndex + 1}` : '';
+        return `- [${src}${where}] ${t.title} (${t.projectName}) | ID: ${t.uid || `${t.source}:${t.id}`}${turnTag}\n  命中: ${t.snippet || t.title}`;
       });
 
       const sections = [];
       if (resultLines.length) {
-        sections.push(`搜索「${args.query}」在当前范围内命中 ${matches.length} 条对话：\n${resultLines.join('\n')}`);
-      } else if (hasMoreContent || failedHosts.length > 0) {
+        const dropNote = droppedByGlobalLimit > 0 ? `（按时间合并后展示前 ${sliced.length} 条，另有 ${droppedByGlobalLimit} 条命中可提高 limit 或指定 host 查看）` : '';
+        sections.push(`搜索「${args.query}」在当前范围内命中 ${matches.length} 条对话${dropNote}：\n${resultLines.join('\n')}`);
+      } else if (hasMoreContent || hasMoreMetadata || failedHosts.length > 0) {
         sections.push(`在当前扫描范围内未命中包含「${args.query}」的对话（注意：搜索尚未覆盖全部历史正文或存在失败主机，不代表更早/离线主机中不存在）。`);
       } else {
         sections.push(`已全量扫描所选范围，未找到包含「${args.query}」的对话。`);
@@ -1081,8 +1253,16 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
           `⚠ 以下 ${failedHosts.length} 台远端主机搜索失败（未纳入结果）：${failedHosts.map((f) => `${f.hostLabel} (${f.error})`).join('；')}`
         );
       }
+      if (hasMoreMetadata && nextMetaOffset !== null) {
+        sections.push(`提示：还有更多标题/摘要命中，可调用 search_threads(query=${JSON.stringify(args.query)}, metaOffset=${nextMetaOffset}) 查看下一页标题命中。`);
+      }
       if (hasMoreContent && nextScanOffset !== null) {
-        sections.push(`提示：如需继续扫描更早的对话正文，请再次调用 search_threads(query=${JSON.stringify(args.query)}, scanOffset=${nextScanOffset})。`);
+        const useHostMap = hostCoverage.length > 1;
+        const offsetArg = useHostMap
+          ? `hostScanOffsets=${JSON.stringify(nextHostScanOffsets)}`
+          : `scanOffset=${nextScanOffset}`;
+        const skipArg = nextScanRequiresSkipMetadata ? ', skipMetadata=true' : '';
+        sections.push(`提示：如需继续扫描更早的对话正文，请再次调用 search_threads(query=${JSON.stringify(args.query)}, ${offsetArg}${skipArg})。`);
       }
 
       return {
@@ -1090,11 +1270,17 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
         structuredContent: {
           query: args.query,
           totalMatching: matches.length,
+          droppedByGlobalLimit,
           threads: sliced,
           searchScope: {
-            scanOffset,
+            scanOffset: defaultScanOffset,
+            metaOffset,
+            hasMoreMetadata,
+            nextMetaOffset,
             hasMoreContent,
             nextScanOffset,
+            nextHostScanOffsets,
+            nextScanRequiresSkipMetadata,
             hosts: hostCoverage,
             failedHosts,
           },
@@ -1148,6 +1334,7 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
           structuredContent: {
             thread: compactThreadForTree(data.thread, hostObj.id, hostObj.label),
             totalTurns: data.totalTurns,
+            canonicalTotalTurns: data.canonicalTotalTurns ?? data.totalTurns,
             returnedTurns: data.returnedTurns ?? data.turns.length,
             truncated: Boolean(data.truncated),
             maxChars: data.maxChars ?? effectiveMaxChars,
@@ -1174,6 +1361,7 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
         structuredContent: {
           thread: compactThreadForTree(data.thread, 'local', '本机'),
           totalTurns: data.totalTurns,
+          canonicalTotalTurns: data.canonicalTotalTurns ?? data.totalTurns,
           returnedTurns: data.returnedTurns ?? data.turns.length,
           truncated: Boolean(data.truncated),
           maxChars: data.maxChars ?? effectiveMaxChars,
@@ -1210,12 +1398,21 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
       const text = formatLinkedFileForAgent(data);
       const content = [{ type: 'text', text }];
 
-      if (data.imageBase64 && Buffer.byteLength(data.imageBase64, 'base64') <= 1_500_000) {
+      // Only attach model-supported raster image MIME types (png/jpeg/gif/webp) under 1.5 MB
+      const MODEL_SUPPORTED_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
+      const effectiveImageMime = data.kind === 'pdf' ? 'image/png' : (data.mimeType || 'image/png');
+      let attachedInlineImage = false;
+      if (
+        data.imageBase64 &&
+        MODEL_SUPPORTED_IMAGE_MIMES.has(effectiveImageMime) &&
+        Buffer.byteLength(data.imageBase64, 'base64') <= 1_500_000
+      ) {
         content.push({
           type: 'image',
           data: data.imageBase64,
-          mimeType: data.kind === 'pdf' ? 'image/png' : (data.mimeType || 'image/png'),
+          mimeType: effectiveImageMime,
         });
+        attachedInlineImage = true;
       }
 
       // Omit duplicate raw base64/dataUrl from model structuredContent to keep trajectory well under 1 MiB
@@ -1224,7 +1421,7 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
         content,
         structuredContent: {
           ...compactMeta,
-          hasInlineImage: Boolean(imageBase64),
+          hasInlineImage: attachedInlineImage,
         },
       };
     }
@@ -1236,7 +1433,7 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
     {
       title: 'Export Conversation to Markdown, HTML, or PDF',
       description:
-        'Export an Antigravity or Codex conversation (local or SSH remote) to a clean Markdown (.md), self-contained offline HTML (.html with embedded KaTeX math), or A4 PDF (.pdf) file. Never modifies source conversation databases.',
+        'Export an Antigravity or Codex conversation (local or SSH remote) to a clean Markdown (.md), self-contained offline HTML (.html with embedded KaTeX math), or A4 PDF (.pdf) file inside the configured export directory. Never overwrites existing files and never modifies source conversation databases.',
       inputSchema: {
         format: z.enum(['markdown', 'html', 'pdf']).describe('Target export format: "markdown", "html", or "pdf".'),
         host: z.string().optional().describe('Optional SSH host alias/id/label (omit or "local" for local machine).'),
@@ -1244,13 +1441,12 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
         id: z.string().min(1).describe('Conversation/thread ID, "conversation://<id>", "agy:<id>", "codex:<id>", or "ssh:<hostId>:<source>:<id>".'),
         turnIndices: z.array(z.number().int().min(0)).optional().describe('Optional canonical turn indices to export a specific subset.'),
         includeCommentary: z.boolean().optional().describe('Include intermediate commentary turns and tool usage details (default false).'),
-        outputPath: z.string().optional().describe('Optional target file path or directory. Defaults to ~/Downloads/cross-threads-exports/.'),
-        overwrite: z.boolean().optional().describe('Overwrite existing file at outputPath instead of auto-suffixing (default false).'),
+        outputPath: z.string().optional().describe('Optional relative filename or path inside the configured export directory (defaults to ~/Downloads/cross-threads-exports/).'),
       },
-      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
     },
     async (args) => {
-      const res = await resolveAndExportThread(args);
+      const res = await resolveAndExportThread(args, { isModelCall: true });
       const kb = (res.size / 1024).toFixed(1);
       const summary = [
         `已导出对话「${res.threadTitle || res.threadUid}」为 ${res.format.toUpperCase()}：`,
@@ -1293,7 +1489,13 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
               : ['(无)']),
             '\n提示：接入/移除主机、启用/禁用主机，以及远端插件的部署/卸载，请在 Cross Threads 侧边栏「🌐 远端主机管理」界面中确认执行。',
           ];
-          return { content: [{ type: 'text', text: lines.join('\n') }], structuredContent: reg };
+          return {
+            content: [{ type: 'text', text: lines.join('\n') }],
+            structuredContent: {
+              hosts: (reg.hosts || []).map(sanitizeHostForExposure),
+              available: (reg.available || []).map(sanitizeHostForExposure),
+            },
+          };
         }
 
         if (!args.host) throw new Error(`action="${action}" 需要指定 host 参数`);
@@ -1313,7 +1515,8 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
     );
   }
 
-  // 7. App-only UI tools
+  // 7. App-only UI tools (omitted when `--no-app-tools` is set for non-UI CLI clients)
+  if (!noAppTools) {
   server.registerTool(
     'app_list_threads',
     {
@@ -1325,6 +1528,9 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
         deepSearch: z.boolean().optional(),
         limit: z.number().int().min(1).max(200).optional(),
         scanOffset: z.number().int().min(0).optional(),
+        hostScanOffsets: z.record(z.number().int().min(0)).optional(),
+        metaOffset: z.number().int().min(0).optional(),
+        skipMetadata: z.boolean().optional(),
         scanLimit: z.number().int().min(5).max(200).optional(),
       },
       _meta: { ui: { visibility: ['app'] } },
@@ -1335,14 +1541,21 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
         // Run live deep search across enabled remote hosts too (never swallowing errors)
         const targets = payload.managedHosts.filter((h) => h.enabled === true);
         const searchRemoteFn = indexOptions.searchRemoteHost || searchRemoteHost;
+        const hostScanOffsets = args.hostScanOffsets && typeof args.hostScanOffsets === 'object' ? args.hostScanOffsets : null;
         const remoteSearches = await Promise.all(
           targets.map(async (h) => {
             try {
+              const rOffset =
+                hostScanOffsets && Number.isInteger(hostScanOffsets[h.id])
+                  ? Math.max(0, hostScanOffsets[h.id])
+                  : Math.max(0, Number(args.scanOffset) || 0);
               const res = await searchRemoteFn(h, {
                 query: args.query,
                 source: args.source || 'all',
                 limit: 25,
-                scanOffset: args.scanOffset || 0,
+                scanOffset: rOffset,
+                metaOffset: Math.max(0, Number(args.metaOffset) || 0),
+                skipMetadata: Boolean(args.skipMetadata),
                 scanLimit: args.scanLimit ? Math.min(args.scanLimit, 150) : 35,
               });
               const threads = Array.isArray(res) ? res : (res?.threads || []);
@@ -1384,12 +1597,46 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
         if (payload.searchMeta) {
           payload.searchMeta.remoteCoverage = remoteCoverage;
           payload.searchMeta.failedHosts = failedHosts;
-          const allMore = [
-            ...(payload.searchMeta.localCoverage?.hasMoreContent ? [payload.searchMeta.localCoverage.nextScanOffset] : []),
-            ...remoteCoverage.filter((c) => c.hasMoreContent && Number.isInteger(c.nextScanOffset)).map((c) => c.nextScanOffset),
-          ];
+          const nextHostOffsets = {};
+          const allMore = [];
+          let requiresSkipMeta = Boolean(payload.searchMeta.localCoverage?.nextScanRequiresSkipMetadata);
+          let hasMoreMeta = Boolean(payload.searchMeta.localCoverage?.hasMoreMetadata);
+          const metaOffsets = [];
+          if (payload.searchMeta.localCoverage?.hasMoreMetadata && Number.isInteger(payload.searchMeta.localCoverage.nextMetaOffset)) {
+            metaOffsets.push(payload.searchMeta.localCoverage.nextMetaOffset);
+          }
+          if (payload.searchMeta.localCoverage?.hasMoreContent && Number.isInteger(payload.searchMeta.localCoverage.nextScanOffset)) {
+            nextHostOffsets.local = payload.searchMeta.localCoverage.nextScanOffset;
+            allMore.push(payload.searchMeta.localCoverage.nextScanOffset);
+          } else if (Number.isInteger(payload.searchMeta.localCoverage?.contentScannedThrough)) {
+            nextHostOffsets.local = payload.searchMeta.localCoverage.contentScannedThrough;
+          }
+          for (const c of remoteCoverage) {
+            if (c.hasMoreMetadata) {
+              hasMoreMeta = true;
+              if (Number.isInteger(c.nextMetaOffset)) metaOffsets.push(c.nextMetaOffset);
+            }
+            if (c.hasMoreContent && Number.isInteger(c.nextScanOffset)) {
+              nextHostOffsets[c.hostId] = c.nextScanOffset;
+              allMore.push(c.nextScanOffset);
+              if (c.nextScanRequiresSkipMetadata) requiresSkipMeta = true;
+            } else if (Number.isInteger(c.contentScannedThrough)) {
+              nextHostOffsets[c.hostId] = c.contentScannedThrough;
+            }
+          }
+          // Preserve offset 0 for hosts that failed on page 1 so a retry scans them from the start
+          for (const f of failedHosts) {
+            if (!(f.hostId in nextHostOffsets)) {
+              nextHostOffsets[f.hostId] =
+                hostScanOffsets && Number.isInteger(hostScanOffsets[f.hostId]) ? hostScanOffsets[f.hostId] : 0;
+            }
+          }
+          payload.searchMeta.hasMoreMetadata = hasMoreMeta;
+          payload.searchMeta.nextMetaOffset = metaOffsets.length ? Math.min(...metaOffsets) : null;
           payload.searchMeta.hasMoreContent = allMore.length > 0;
           payload.searchMeta.nextScanOffset = allMore.length ? Math.min(...allMore) : null;
+          payload.searchMeta.nextHostScanOffsets = nextHostOffsets;
+          payload.searchMeta.nextScanRequiresSkipMetadata = requiresSkipMeta;
         }
       }
       return {
@@ -1541,7 +1788,7 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
     },
     async (args) => {
       const allowHtml = args.mode === 'open' && sessionExportedHtmlPaths.has(pathKey(args.target));
-      const res = openLocalTarget(args, { allowHtml });
+      const res = await openLocalTargetAsync(args, { allowHtml });
       return {
         content: [{ type: 'text', text: `Opened (${res.mode}): ${res.target}` }],
         structuredContent: res,
@@ -1724,11 +1971,18 @@ export function createCrossThreadsServer({ dataDir = '', localOnly = false, inde
       return { content: [{ type: 'text', text: 'Saved.' }], structuredContent: saved };
     }
   );
+  }
 
   return server;
 }
 
 async function main() {
+  process.on('uncaughtException', (err) => {
+    console.error('[cross-threads] Uncaught exception (kept alive):', err);
+  });
+  process.on('unhandledRejection', (reason) => {
+    console.error('[cross-threads] Unhandled rejection:', reason);
+  });
   await ensureSqliteReady();
   const cli = parseCliArgs(process.argv.slice(2));
   if (cli.smokeTest) {
@@ -1746,6 +2000,7 @@ async function main() {
   const server = createCrossThreadsServer({
     dataDir: cli.dataDir,
     localOnly: cli.localOnly,
+    noAppTools: cli.noAppTools,
     indexOptions: cli.allowedDirs.length ? { allowedDirs: cli.allowedDirs } : {},
   });
   const transport = new StdioServerTransport();

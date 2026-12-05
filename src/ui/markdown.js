@@ -7,7 +7,7 @@
  * cards, and mentioned-file headers.
  */
 import katex from 'katex';
-import { classifyLinkTarget, trimBareUrl } from '../links.mjs';
+import { classifyLinkTarget, replaceMarkdownLinks, trimBareUrl } from '../links.mjs';
 
 export function escapeHtml(str) {
   return String(str ?? '')
@@ -126,17 +126,18 @@ function threadIconSvg() {
   return '<svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 3.5h11v7.5H6.5L3.5 13.5V11H2.5z"/></svg>';
 }
 
-function renderFilePillHtml(info, label, options = {}) {
+function renderFilePillHtml(info, label, options = {}, labelHtml = null) {
   const lineText = info.startLine
     ? (info.endLine && info.endLine !== info.startLine ? `L${info.startLine}-${info.endLine}` : `L${info.startLine}`)
-    : '';
+    : (info.page ? `P${info.page}` : '');
   const lineBadge = lineText ? `<span class="md-line-badge">${escapeHtml(lineText)}</span>` : '';
+  const innerLabel = labelHtml != null ? labelHtml : escapeHtml(label);
   if (options.staticExport) {
     const tooltip = `${info.path}${lineText ? ` (${lineText})` : ''}`;
     return (
       `<span class="md-link-pill md-file-pill" title="${escapeHtml(tooltip)}">` +
       `${fileIconSvg(info.ext)}` +
-      `<span class="md-pill-label">${escapeHtml(label)}</span>` +
+      `<span class="md-pill-label">${innerLabel}</span>` +
       `${lineBadge}</span>`
     );
   }
@@ -148,18 +149,21 @@ function renderFilePillHtml(info, label, options = {}) {
     ` data-link-uri="${escapeHtml(info.fileUri || '')}"` +
     ` data-link-line="${info.startLine || ''}"` +
     ` data-link-end-line="${info.endLine || ''}"` +
+    ` data-link-page="${info.page || ''}"` +
     ` title="${escapeHtml(tooltip)}">` +
     `${fileIconSvg(info.ext)}` +
-    `<span class="md-pill-label">${escapeHtml(label)}</span>` +
+    `<span class="md-pill-label">${innerLabel}</span>` +
     `${lineBadge}</button>`
   );
 }
 
-function renderThreadPillHtml(source, threadId, label, options = {}, asCard = false) {
+function renderThreadPillHtml(source, threadId, label, options = {}, asCard = false, labelHtml = null) {
   const resolvedTitle =
     typeof options.resolveThreadTitle === 'function' ? options.resolveThreadTitle(source, threadId) : '';
   const isBareId = !label || label === threadId || label.startsWith('子对话 ');
   const displayLabel = isBareId && resolvedTitle ? resolvedTitle : (label || resolvedTitle || threadId.slice(0, 8));
+  const useCustomHtml = !isBareId && label && labelHtml != null;
+  const innerLabel = useCustomHtml ? labelHtml : escapeHtml(displayLabel);
   const srcName = source === 'codex' ? 'Codex' : 'AGY';
   const tooltip = options.staticExport
     ? `${srcName} 对话: ${displayLabel} (${threadId})`
@@ -172,7 +176,7 @@ function renderThreadPillHtml(source, threadId, label, options = {}, asCard = fa
         `<span class="md-thread-card-ico">${threadIconSvg()}</span>` +
         `<span class="md-thread-card-body">` +
         `<span class="md-thread-card-kicker">关联对话 · ${escapeHtml(srcName)}</span>` +
-        `<span class="md-thread-card-title">${escapeHtml(displayLabel)}</span>` +
+        `<span class="md-thread-card-title">${innerLabel}</span>` +
         `</span></div>`
       );
     }
@@ -184,7 +188,7 @@ function renderThreadPillHtml(source, threadId, label, options = {}, asCard = fa
       `<span class="md-thread-card-ico">${threadIconSvg()}</span>` +
       `<span class="md-thread-card-body">` +
       `<span class="md-thread-card-kicker">已创建的关联对话 · ${escapeHtml(srcName)}</span>` +
-      `<span class="md-thread-card-title">${escapeHtml(displayLabel)}</span>` +
+      `<span class="md-thread-card-title">${innerLabel}</span>` +
       `</span>` +
       `<span class="md-thread-card-go">打开 →</span>` +
       `</button>`
@@ -195,7 +199,7 @@ function renderThreadPillHtml(source, threadId, label, options = {}, asCard = fa
     return (
       `<span class="md-link-pill md-thread-pill" title="${escapeHtml(tooltip)}">` +
       `${threadIconSvg()}` +
-      `<span class="md-pill-label">${escapeHtml(displayLabel)}</span>` +
+      `<span class="md-pill-label">${innerLabel}</span>` +
       `</span>`
     );
   }
@@ -206,70 +210,98 @@ function renderThreadPillHtml(source, threadId, label, options = {}, asCard = fa
     ` data-thread-id="${escapeHtml(threadId)}"` +
     ` title="${escapeHtml(tooltip)}">` +
     `${threadIconSvg()}` +
-    `<span class="md-pill-label">${escapeHtml(displayLabel)}</span>` +
+    `<span class="md-pill-label">${innerLabel}</span>` +
     `</button>`
   );
 }
 
-function renderWebLinkHtml(url, label) {
+function renderWebLinkHtml(url, label, labelHtml = null) {
+  const innerLabel = labelHtml != null ? labelHtml : escapeHtml(label);
   return (
     `<a class="md-link" href="${escapeHtml(url)}" data-link-kind="web" data-external-url="${escapeHtml(url)}"` +
     ` target="_blank" rel="noopener noreferrer" title="${escapeHtml(url)}">` +
-    `${escapeHtml(label)}<span class="md-ext-arrow" aria-hidden="true">↗</span></a>`
+    `${innerLabel}<span class="md-ext-arrow" aria-hidden="true">↗</span></a>`
   );
 }
 
 function renderInline(raw, options = {}) {
-  let text = String(raw ?? '');
+  // Strip raw NUL bytes so user text can never forge internal slot placeholders
+  let text = String(raw ?? '').replace(/\u0000/g, '');
   const slots = [];
-  const stash = (html) => {
+  const slotPlain = [];
+  const stash = (html, plain = '') => {
     const idx = slots.length;
     slots.push(html);
+    slotPlain.push(plain);
     return `\u0000SLOT${idx}\u0000`;
   };
 
+  // Resolve any previously stashed slots (e.g. inline code inside a link label) cleanly:
+  // plain text for attributes/tooltips, escaped+restored HTML for visible label bodies.
+  const expandPlainSlots = (s) =>
+    String(s ?? '').replace(/\u0000SLOT(\d+)\u0000/g, (_, idx) => slotPlain[Number(idx)] ?? '');
+  const expandHtmlSlots = (s) => {
+    const parts = String(s ?? '').split(/(\u0000SLOT\d+\u0000)/g);
+    let out = '';
+    for (const part of parts) {
+      const m = part.match(/^\u0000SLOT(\d+)\u0000$/);
+      if (m) out += slots[Number(m[1])] ?? '';
+      else out += escapeHtml(part);
+    }
+    return out;
+  };
+
   // 1. Inline code spans first so nothing inside backticks is interpreted
-  text = text.replace(/`([^`\n]+)`/g, (_, code) => stash(`<code class="md-code">${escapeHtml(code)}</code>`));
+  text = text.replace(/`([^`\n]+)`/g, (_, code) => stash(`<code class="md-code">${escapeHtml(code)}</code>`, code));
 
   // 2. Codex spawned thread directives `::created-thread{threadId="..."}`
   text = text.replace(/::created-thread\{([^}\n]+)\}/g, (whole, attrs) => {
     const idMatch = attrs.match(/\bthreadId\s*=\s*"([^"]+)"/);
     if (!idMatch) return whole;
     const titleMatch = attrs.match(/\btitle\s*=\s*"([^"]+)"/);
-    return stash(renderThreadPillHtml('codex', idMatch[1], titleMatch ? titleMatch[1] : '', options, true));
+    const rawTitle = titleMatch ? titleMatch[1] : '';
+    const plainTitle = expandPlainSlots(rawTitle);
+    const htmlTitle = expandHtmlSlots(rawTitle);
+    return stash(renderThreadPillHtml('codex', idMatch[1], plainTitle, options, true, htmlTitle), plainTitle);
   });
 
   // 3. Codex inline annotation markers `:codex-annotation{index="N" id="..."}`
   text = text.replace(/:codex-annotation\{([^}\n]+)\}/g, (_, attrs) => {
     const idxMatch = attrs.match(/\bindex\s*=\s*"?(\d+)"?/);
     const n = idxMatch ? idxMatch[1] : '•';
-    return stash(`<span class="md-anno-badge" title="批注 #${escapeHtml(n)}">#${escapeHtml(n)}</span>`);
+    return stash(`<span class="md-anno-badge" title="批注 #${escapeHtml(n)}">#${escapeHtml(n)}</span>`, `#${n}`);
   });
 
-  // 4. Markdown links: both `[label](<target with spaces>)` and `[label](balanced-target)`
-  text = text.replace(
-    /\[([^\]\n]+)\]\((?:<([^>\n]+)>|((?:[^\s()<>]+|\([^\s()<>]*\))+))\)/g,
+  // 4. Markdown links: linear-time ReDoS-proof scanner
+  text = replaceMarkdownLinks(
+    text,
     (_, label, angleTarget, plainTarget) => {
-      const rawTarget = angleTarget || plainTarget || '';
+      const rawTarget = expandPlainSlots(angleTarget || plainTarget || '');
+      const labelPlain = expandPlainSlots(label);
+      const labelHtml = expandHtmlSlots(label);
       const info = classifyLinkTarget(rawTarget, options);
-      if (!info) return stash(escapeHtml(label));
-      if (info.kind === 'file') return stash(renderFilePillHtml(info, label, options));
-      if (info.kind === 'thread') return stash(renderThreadPillHtml(info.source, info.threadId, label, options, false));
-      if (info.kind === 'web') return stash(renderWebLinkHtml(info.url, label));
+      if (!info) return stash(labelHtml, labelPlain);
+      if (info.kind === 'file') return stash(renderFilePillHtml(info, labelPlain, options, labelHtml), labelPlain);
+      if (info.kind === 'thread') {
+        return stash(renderThreadPillHtml(info.source, info.threadId, labelPlain, options, false, labelHtml), labelPlain);
+      }
+      if (info.kind === 'web') return stash(renderWebLinkHtml(info.url, labelPlain, labelHtml), labelPlain);
       if (info.kind === 'customization') {
         if (options.staticExport) {
           return stash(
             `<span class="md-link-pill md-custom-pill" title="${escapeHtml(info.rawTarget)}">` +
-            `<span class="md-pill-label">${escapeHtml(label)}</span></span>`
+            `<span class="md-pill-label">${labelHtml}</span></span>`,
+            labelPlain
           );
         }
         return stash(
           `<button type="button" class="md-link-pill md-custom-pill" data-link-kind="copy"` +
           ` data-copy-text="${escapeHtml(info.rawTarget)}" title="点击复制 ${escapeHtml(info.rawTarget)}">` +
-          `<span class="md-pill-label">${escapeHtml(label)}</span></button>`
+          `<span class="md-pill-label">${labelHtml}</span></button>`,
+          labelPlain
         );
       }
-      return stash(escapeHtml(label));
+      return stash(labelHtml, labelPlain);
     }
   );
 
@@ -528,7 +560,7 @@ export function renderMarkdown(raw, options = {}) {
       if (level === 2 && mentionedFile) {
         const info = classifyLinkTarget(mentionedFile[2].trim(), options);
         if (info && info.kind === 'file') {
-          html.push(`<div class="md-mentioned-file">${renderFilePillHtml(info, mentionedFile[1].trim())}</div>`);
+          html.push(`<div class="md-mentioned-file">${renderFilePillHtml(info, mentionedFile[1].trim(), options)}</div>`);
           i++;
           continue;
         }
@@ -553,14 +585,22 @@ export function renderMarkdown(raw, options = {}) {
       continue;
     }
 
-    // Blockquote
+    // Blockquote (cap recursion depth to prevent stack overflow on pathological `>>>>...` inputs)
     if (/^\s*>\s?/.test(line)) {
       const qLines = [];
       while (i < lines.length && /^\s*>\s?/.test(lines[i])) {
         qLines.push(lines[i].replace(/^\s*>\s?/, ''));
         i++;
       }
-      html.push(`<blockquote class="md-quote">${renderMarkdown(qLines.join('\n'), options)}</blockquote>`);
+      const depth = Number(options._quoteDepth) || 0;
+      if (depth >= 20) {
+        const flat = qLines.map((l) => renderInline(l, options)).join('<br/>');
+        html.push(`<blockquote class="md-quote"><p class="md-p">${flat}</p></blockquote>`);
+      } else {
+        html.push(
+          `<blockquote class="md-quote">${renderMarkdown(qLines.join('\n'), { ...options, _quoteDepth: depth + 1 })}</blockquote>`
+        );
+      }
       continue;
     }
 

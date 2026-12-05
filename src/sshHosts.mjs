@@ -7,6 +7,43 @@ import { getHomeDir } from './paths.mjs';
 
 const sshGCache = new Map();
 
+export function buildSshEnv() {
+  const env = { ...process.env };
+  if (process.platform === 'win32') {
+    // OpenSSH_for_Windows requires %ProgramData% (for ProgramData\ssh\ssh_config) and exits 255
+    // silently when MCP hosts strip it from the child environment.
+    const sysDrive = env.SYSTEMDRIVE || env.SystemDrive || 'C:';
+    if (!env.ProgramData && !env.PROGRAMDATA) {
+      env.ProgramData = `${sysDrive}\\ProgramData`;
+    }
+    if (!env.SystemRoot && env.SYSTEMROOT) {
+      env.SystemRoot = env.SYSTEMROOT;
+    }
+    if (!env.windir) {
+      env.windir = env.SystemRoot || `${sysDrive}\\Windows`;
+    }
+  }
+  return env;
+}
+
+export function atomicWriteJsonFile(filePath, content) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(filePath)}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`
+  );
+  try {
+    fs.writeFileSync(tmpPath, content, 'utf8');
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.rmSync(tmpPath, { force: true });
+    } catch {}
+    throw err;
+  }
+}
+
 function globToRegExp(pattern, caseInsensitive = false) {
   const escaped = String(pattern || '').replace(/[.+^${}()|[\]\\]/g, '\\$&');
   const regexStr = '^' + escaped.replace(/\*/g, '.*').replace(/\?/g, '.') + '$';
@@ -181,6 +218,7 @@ function parseSshConfigBlocks(cfgPath, home) {
   const blocks = [];
   const concreteAliases = [];
   const seenAliases = new Set();
+  const visitedFiles = [];
   const sshDir = path.join(home, '.ssh');
   let hasDynamicMatch = false;
 
@@ -192,6 +230,8 @@ function parseSshConfigBlocks(cfgPath, home) {
 
     let raw = '';
     try {
+      const st = fs.statSync(resolved);
+      visitedFiles.push(`${resolved}:${st.mtimeMs}:${st.size}`);
       raw = fs.readFileSync(resolved, 'utf8');
     } catch {
       return;
@@ -260,7 +300,8 @@ function parseSshConfigBlocks(cfgPath, home) {
   }
 
   readConfigFile(cfgPath, new Set(), null);
-  return { blocks, concreteAliases, hasDynamicMatch };
+  const configFingerprint = visitedFiles.join('|');
+  return { blocks, concreteAliases, hasDynamicMatch, configFingerprint };
 }
 
 function expandSshPercentTokens(str, { alias, hostName, port, user }) {
@@ -289,22 +330,32 @@ function normalizeProxyCommand(rawCmd, ctx) {
   return expandSshPercentTokens(clean, ctx).replace(/\s+/g, ' ').trim();
 }
 
-function querySshG(cfgPath, alias) {
+function querySshG(cfgPath, alias, configFingerprint = '') {
   if (!cfgPath || !alias || alias.startsWith('-')) return null;
-  let mtimeMs = 0;
-  try {
-    mtimeMs = fs.statSync(cfgPath).mtimeMs;
-  } catch {
-    return null;
+  let fp = configFingerprint;
+  if (!fp) {
+    try {
+      const st = fs.statSync(cfgPath);
+      fp = `${path.resolve(cfgPath)}:${st.mtimeMs}:${st.size}`;
+    } catch {
+      return null;
+    }
   }
-  const cacheKey = `${path.resolve(cfgPath)}|${mtimeMs}|${alias}`;
-  if (sshGCache.has(cacheKey)) return sshGCache.get(cacheKey);
+  const cacheKey = `${fp}|${alias}`;
+  const cached = sshGCache.get(cacheKey);
+  if (cached) {
+    // Re-try transient failures after 30s; keep valid results cached until config fingerprint changes
+    if (cached.ok || Date.now() - cached.at < 30000) {
+      return cached.value;
+    }
+  }
 
   try {
     const out = execFileSync('ssh', ['-G', '-F', cfgPath, '--', alias], {
       encoding: 'utf8',
       timeout: 1500,
       windowsHide: true,
+      env: buildSshEnv(),
       stdio: ['ignore', 'pipe', 'ignore'],
     });
     const map = {};
@@ -315,10 +366,10 @@ function querySshG(cfgPath, alias) {
       const v = ln.slice(idx + 1).trim();
       if (!(k in map)) map[k] = v;
     }
-    sshGCache.set(cacheKey, map);
+    sshGCache.set(cacheKey, { ok: true, value: map, at: Date.now() });
     return map;
   } catch {
-    sshGCache.set(cacheKey, null);
+    sshGCache.set(cacheKey, { ok: false, value: null, at: Date.now() });
     return null;
   }
 }
@@ -385,7 +436,10 @@ function evaluateAliasFromBlocks(alias, parsedConfig, options = {}) {
 
   let opaqueRoute = false;
   if (hasDynamicMatch) {
-    const sshG = options.useSshG === false ? null : querySshG(options.resolvedConfigPath, alias);
+    const sshG =
+      options.useSshG === false
+        ? null
+        : querySshG(options.resolvedConfigPath, alias, parsedConfig.configFingerprint || '');
     if (sshG) {
       if (sshG.hostname) fields.hostName = sshG.hostname;
       let localUser = '';
@@ -781,16 +835,37 @@ export function loadHostRegistry(dataDir, options = {}) {
   const regPath = getRegistryPath(dataDir);
 
   let stored = null;
+  let registryExists = false;
+  let registryCorrupt = false;
   if (fs.existsSync(regPath)) {
+    registryExists = true;
     try {
-      stored = JSON.parse(fs.readFileSync(regPath, 'utf8'));
+      const parsed = JSON.parse(fs.readFileSync(regPath, 'utf8'));
+      if (parsed && Array.isArray(parsed.hosts)) {
+        stored = parsed;
+      } else {
+        registryCorrupt = true;
+      }
     } catch {
-      stored = null;
+      registryCorrupt = true;
     }
   }
 
-  // First-time initialization: auto-enable hosts already connected in AGY or Codex
-  if (!stored || !Array.isArray(stored.hosts)) {
+  // NEVER silently overwrite or auto-enable hosts when an existing registry file is corrupt/truncated!
+  if (registryCorrupt) {
+    try {
+      process.stderr.write(`[cross-threads] Warning: failed to parse ${regPath}; refusing to reset host registry.\n`);
+    } catch {}
+    return {
+      hosts: [],
+      available: discovered,
+      registryError: `主机注册表文件损坏或无法解析，已拒绝自动重置以保护禁用/自定义配置: ${regPath}`,
+    };
+  }
+
+  // First-time initialization (strictly when remote-hosts.json does not exist yet):
+  // auto-enable hosts already connected in AGY or Codex
+  if (!registryExists || !stored) {
     const initialEnabled = discovered
       .filter((h) => h.discoveredBy.includes('agy') || h.discoveredBy.includes('codex'))
       .map((h) => ({
@@ -870,16 +945,40 @@ export function loadHostRegistry(dataDir, options = {}) {
 export function saveHostRegistry(dataDir, registryObj) {
   const regPath = getRegistryPath(dataDir);
   try {
-    fs.mkdirSync(path.dirname(regPath), { recursive: true });
     // Don't bloat registry file with dynamic projectLabelHints
     const clean = {
       version: 1,
       hosts: (registryObj.hosts || []).map(({ projectLabelHints, discoveredBy, ...rest }) => rest),
     };
-    fs.writeFileSync(regPath, JSON.stringify(clean, null, 2), 'utf8');
+    atomicWriteJsonFile(regPath, JSON.stringify(clean, null, 2));
   } catch {
     // non-fatal
   }
+}
+
+/**
+ * Patch status-only fields (lastSyncedAt, lastError, remotePluginVersion, remoteCodexConfigured)
+ * for an existing managed host without EVER re-adding a removed host or re-enabling a disabled host.
+ */
+export function updateManagedHostStatus(dataDir, hostId, patch = {}, { requireEnabled = false, options = {} } = {}) {
+  const reg = loadHostRegistry(dataDir, options);
+  if (reg.registryError) return { updated: false, host: null };
+  const idx = reg.hosts.findIndex((h) => h.id === hostId);
+  if (idx < 0) return { updated: false, host: null };
+  const existing = reg.hosts[idx];
+  if (requireEnabled && existing.enabled !== true) {
+    return { updated: false, host: existing };
+  }
+  const allowedStatusFields = ['lastSyncedAt', 'lastError', 'remotePluginVersion', 'remoteCodexConfigured'];
+  const next = { ...existing };
+  for (const field of allowedStatusFields) {
+    if (patch[field] !== undefined) {
+      next[field] = patch[field];
+    }
+  }
+  reg.hosts[idx] = next;
+  saveHostRegistry(dataDir, reg);
+  return { updated: true, host: next };
 }
 
 /**
@@ -975,8 +1074,11 @@ export function upsertManagedHost(dataDir, hostInput, options = {}) {
 export function removeManagedHost(dataDir, hostId, options = {}) {
   const reg = loadHostRegistry(dataDir, options);
   const removedIds = new Set([hostId]);
+  // Match strictly by exact `id` first; only fall back to exact `sshAlias` when no exact `id` exists.
+  // Never delete multiple hosts sharing a display `label`.
+  const hasExactId = reg.hosts.some((h) => h.id === hostId);
   reg.hosts = reg.hosts.filter((h) => {
-    const hit = h.id === hostId || h.sshAlias === hostId || h.label === hostId;
+    const hit = hasExactId ? h.id === hostId : h.sshAlias === hostId;
     if (hit) removedIds.add(h.id);
     return !hit;
   });
@@ -994,8 +1096,7 @@ export function removeManagedHost(dataDir, hostId, options = {}) {
 export function saveHostCache(dataDir, hostId, payload) {
   const dir = getCacheDir(dataDir);
   try {
-    fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(dir, safeHostFilename(hostId)), JSON.stringify(payload), 'utf8');
+    atomicWriteJsonFile(path.join(dir, safeHostFilename(hostId)), JSON.stringify(payload));
   } catch {
     // ignore
   }

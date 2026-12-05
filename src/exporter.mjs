@@ -1,11 +1,10 @@
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import { extractThreadLinks, localPathToFileUri } from './links.mjs';
-import { getHomeDir, normalizeFsPath } from './paths.mjs';
+import { getHomeDir, isPathInside, normalizeFsPath } from './paths.mjs';
 import { escapeHtml, renderMarkdown } from './ui/markdown.js';
 
 const FORMAT_META = {
@@ -22,6 +21,21 @@ const BLOCKED_EXPORT_SEGMENTS = new Set([
   '.aws',
   '.kube',
   '.git',
+  '.gemini',
+  '.codex',
+  '.claude',
+  '.agents',
+  '.cursor',
+]);
+
+const BLOCKED_EXPORT_FILENAMES = new Set([
+  'agents.md',
+  'gemini.md',
+  'claude.md',
+  'skill.md',
+  'copilot-instructions.md',
+  '.cursorrules',
+  'cursorrules.md',
 ]);
 
 const RESERVED_WIN_NAMES = new Set([
@@ -90,6 +104,13 @@ export function getDefaultExportDir(options = {}) {
   return path.join(home, 'cross-threads-exports');
 }
 
+function realpathNative(p) {
+  if (process.platform === 'win32' && typeof fs.realpathSync.native === 'function') {
+    return fs.realpathSync.native(p);
+  }
+  return fs.realpathSync(p);
+}
+
 function resolveRealAncestorPath(targetPath) {
   const resolved = path.resolve(targetPath);
   const tail = [];
@@ -101,7 +122,7 @@ function resolveRealAncestorPath(targetPath) {
     cur = parent;
   }
   try {
-    const realBase = fs.realpathSync(cur);
+    const realBase = realpathNative(cur);
     return tail.length ? path.join(realBase, ...tail) : realBase;
   } catch {
     return resolved;
@@ -150,25 +171,46 @@ export function assertSafeExportDir(dirPath, { homeDir = '' } = {}) {
   return normalizeFsPath(resolved);
 }
 
-export function assertSafeExportPath(filePath, formatMeta) {
+export function assertSafeExportPath(filePath, formatMeta, { confineToDir = '' } = {}) {
   const raw = String(filePath || '').trim();
   if (!raw || raw.includes('\u0000')) {
     throw new Error('无效的导出路径');
   }
   const resolved = path.resolve(raw);
-  const realResolved = resolveRealAncestorPath(resolved);
-  const ext = path.extname(resolved).toLowerCase();
-  if (ext !== formatMeta.ext) {
-    throw new Error(`导出文件扩展名必须为 ${formatMeta.ext}，收到: ${ext || '(无)'}`);
+
+  // Refuse overwriting or following an existing symlink at the destination path
+  try {
+    const lst = fs.lstatSync(resolved);
+    if (lst.isSymbolicLink()) {
+      throw new Error(`出于安全策略，禁止导出到符号链接目标: ${resolved}`);
+    }
+  } catch (err) {
+    if (err?.code !== 'ENOENT') {
+      if (String(err?.message || '').includes('符号链接')) throw err;
+    }
   }
 
+  const realResolved = resolveRealAncestorPath(resolved);
+
   for (const checkPath of [resolved, realResolved]) {
+    const ext = path.extname(checkPath).toLowerCase();
+    if (ext !== formatMeta.ext) {
+      throw new Error(`导出文件扩展名必须为 ${formatMeta.ext}，收到: ${ext || '(无)'}`);
+    }
     const baseLower = path.basename(checkPath).toLowerCase();
-    if (baseLower.startsWith('.env') || baseLower.startsWith('id_')) {
+    if (baseLower.startsWith('.env') || baseLower.startsWith('id_') || BLOCKED_EXPORT_FILENAMES.has(baseLower)) {
       throw new Error(`出于安全策略，禁止导出到敏感文件名: ${resolved}`);
     }
   }
   assertPathNotSensitiveDir(resolved, realResolved);
+
+  if (confineToDir) {
+    const resolvedConfine = path.resolve(confineToDir);
+    const realConfine = resolveRealAncestorPath(resolvedConfine);
+    if (!isPathInside(resolved, resolvedConfine) || !isPathInside(realResolved, realConfine)) {
+      throw new Error(`出于安全策略，模型调用导出时目标路径必须位于导出目录 (${resolvedConfine}) 内部: ${resolved}`);
+    }
+  }
 
   return resolved;
 }
@@ -191,57 +233,61 @@ export function resolveExportOutputPath({
   exportDir = '',
   homeDir = '',
   overwrite = false,
+  confineToDir = '',
   nowMs = Date.now(),
 }) {
   const formatMeta = normalizeExportFormat(format);
   const srcPrefix = thread.source === 'codex' ? 'Codex' : 'AGY';
   const titleSlug = sanitizeExportFilename(thread.title || thread.id || 'thread', 'thread');
   const defaultFilename = `${formatDateStamp(thread.updatedAt || nowMs)}_${srcPrefix}_${titleSlug}${formatMeta.ext}`;
+  const baseDir = getDefaultExportDir({ exportDir, homeDir });
 
   let candidate = '';
-  let explicitFile = false;
   const trimmedOut = expandLeadingTilde(outputPath, homeDir);
 
   if (trimmedOut) {
+    // Resolve relative paths against the export directory rather than an arbitrary server process.cwd()
+    const resolvedInput = path.isAbsolute(trimmedOut)
+      ? path.resolve(trimmedOut)
+      : path.resolve(baseDir, trimmedOut);
     const looksLikeDir =
       /[\\/]$/.test(trimmedOut) ||
-      (fs.existsSync(trimmedOut) && (() => {
-        try { return fs.statSync(trimmedOut).isDirectory(); } catch { return false; }
+      (fs.existsSync(resolvedInput) && (() => {
+        try { return fs.statSync(resolvedInput).isDirectory(); } catch { return false; }
       })());
 
     if (looksLikeDir) {
-      candidate = path.join(path.resolve(trimmedOut), defaultFilename);
+      candidate = path.join(resolvedInput, defaultFilename);
     } else {
-      const resolved = path.resolve(trimmedOut);
-      const ext = path.extname(resolved).toLowerCase();
+      const ext = path.extname(resolvedInput).toLowerCase();
       if (!ext) {
-        candidate = `${resolved}${formatMeta.ext}`;
+        candidate = `${resolvedInput}${formatMeta.ext}`;
       } else {
-        candidate = resolved;
+        candidate = resolvedInput;
       }
-      explicitFile = true;
     }
   } else {
-    const baseDir = getDefaultExportDir({ exportDir, homeDir });
     candidate = path.join(baseDir, defaultFilename);
   }
 
-  let safePath = assertSafeExportPath(candidate, formatMeta);
+  let safePath = assertSafeExportPath(candidate, formatMeta, { confineToDir });
 
   if (!overwrite && fs.existsSync(safePath)) {
-    if (explicitFile) {
-      // Auto-deduplicate rather than silently overwriting user files unless overwrite=true
-    }
     const dir = path.dirname(safePath);
     const stem = path.basename(safePath, formatMeta.ext);
+    let foundUnique = false;
     let idx = 2;
     while (idx < 1000) {
       const next = path.join(dir, `${stem}-${idx}${formatMeta.ext}`);
       if (!fs.existsSync(next)) {
         safePath = next;
+        foundUnique = true;
         break;
       }
       idx++;
+    }
+    if (!foundUnique) {
+      safePath = path.join(dir, `${stem}-${Date.now()}-${Math.floor(Math.random() * 10000)}${formatMeta.ext}`);
     }
   }
 
@@ -960,18 +1006,41 @@ export function findPdfBrowserBinary() {
   return whichBinary(pathNames);
 }
 
+function killProcessTree(pid) {
+  if (!pid) return;
+  if (process.platform === 'win32') {
+    try {
+      const k = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      k.on('error', () => {});
+      k.unref();
+    } catch {}
+  } else {
+    try { process.kill(pid, 'SIGKILL'); } catch {}
+  }
+}
+
 function spawnAsync(bin, args, timeoutMs = 25000) {
   return new Promise((resolve, reject) => {
-    const child = spawn(bin, args, {
-      stdio: ['ignore', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
+    let child;
+    try {
+      child = spawn(bin, args, {
+        stdio: ['ignore', 'ignore', 'pipe'],
+        windowsHide: true,
+      });
+    } catch (err) {
+      reject(err);
+      return;
+    }
     let stderr = '';
     let settled = false;
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
-      try { child.kill(); } catch {}
+      killProcessTree(child.pid);
+      try { child.kill('SIGKILL'); } catch {}
       reject(new Error(`PDF 渲染超时 (${Math.round(timeoutMs / 1000)}s)`));
     }, timeoutMs);
 
@@ -1009,24 +1078,55 @@ function isValidPdfFile(pdfPath) {
   }
 }
 
-export async function renderHtmlToPdf(htmlContent, pdfPath, options = {}) {
-  fs.mkdirSync(path.dirname(pdfPath), { recursive: true });
-
-  if (typeof options.pdfRenderer === 'function') {
-    const engine = await options.pdfRenderer(htmlContent, pdfPath);
-    if (!isValidPdfFile(pdfPath)) {
-      throw new Error('自定义 PDF 渲染器未生成有效 PDF 文件');
-    }
-    return { engine: engine || 'custom' };
+function writeExportFileAtomic(finalPath, content, { overwrite = false } = {}) {
+  const dir = path.dirname(finalPath);
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(finalPath)}.tmp-${process.pid}-${Date.now()}-${Math.floor(Math.random() * 1e6)}`
+  );
+  if (!overwrite) {
+    fs.writeFileSync(finalPath, content, { encoding: 'utf8', flag: 'wx' });
+    return;
   }
+  try {
+    fs.writeFileSync(tmpPath, content, { encoding: 'utf8', flag: 'wx' });
+    fs.renameSync(tmpPath, finalPath);
+  } catch (err) {
+    try { fs.rmSync(tmpPath, { force: true }); } catch {}
+    throw err;
+  }
+}
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cross-threads-pdf-'));
+export async function renderHtmlToPdf(htmlContent, pdfPath, options = {}) {
+  const outDir = path.dirname(pdfPath);
+  fs.mkdirSync(outDir, { recursive: true });
+
+  // Render into a dedicated temp directory next to the target PDF so:
+  //  1. Existing stale PDFs on overwrite:true can never produce false-positive validation,
+  //  2. Snap-confined Chromium on Ubuntu can always read temp HTML under $HOME/outDir,
+  //  3. Final PDF moves atomically into place only after validation succeeds.
+  const tmpDir = fs.mkdtempSync(path.join(outDir, '.cross-threads-pdf-'));
   const tmpHtml = path.join(tmpDir, 'export.html');
-  fs.writeFileSync(tmpHtml, htmlContent, 'utf8');
+  const tmpPdf = path.join(tmpDir, 'output.pdf');
+  const commitPdf = () => {
+    if (!isValidPdfFile(tmpPdf)) return false;
+    fs.renameSync(tmpPdf, pdfPath);
+    return true;
+  };
 
   try {
+    if (typeof options.pdfRenderer === 'function') {
+      const engine = await options.pdfRenderer(htmlContent, tmpPdf);
+      if (!commitPdf()) {
+        throw new Error('自定义 PDF 渲染器未生成有效 PDF 文件');
+      }
+      return { engine: engine || 'custom' };
+    }
+
+    fs.writeFileSync(tmpHtml, htmlContent, 'utf8');
+
+    const errors = [];
     const browserBin = options.browserBin || findPdfBrowserBinary();
-    let browserErr = '';
     if (browserBin) {
       const fileUrl = pathToFileURL(tmpHtml).href;
       const baseFlags = [
@@ -1041,7 +1141,7 @@ export async function renderHtmlToPdf(htmlContent, pdfPath, options = {}) {
         '--no-first-run',
         '--no-default-browser-check',
         '--no-pdf-header-footer',
-        `--print-to-pdf=${pdfPath}`,
+        `--print-to-pdf=${tmpPdf}`,
         fileUrl,
       ];
 
@@ -1051,12 +1151,13 @@ export async function renderHtmlToPdf(htmlContent, pdfPath, options = {}) {
         const headlessFlag = modes[idx];
         const tmpProfile = path.join(tmpDir, `profile-${idx}`);
         try {
+          try { fs.rmSync(tmpPdf, { force: true }); } catch {}
           const { code, stderr } = await spawnAsync(
             browserBin,
             [headlessFlag, `--user-data-dir=${tmpProfile}`, ...baseFlags],
             options.timeoutMs || 25000
           );
-          if (code === 0 && isValidPdfFile(pdfPath)) {
+          if (code === 0 && commitPdf()) {
             return { engine: path.basename(browserBin) };
           }
           lastErr = stderr || `exit ${code}`;
@@ -1064,7 +1165,7 @@ export async function renderHtmlToPdf(htmlContent, pdfPath, options = {}) {
           lastErr = String(err?.message || err);
         }
       }
-      browserErr = `无头浏览器导出 PDF 失败 (${path.basename(browserBin)}): ${lastErr.slice(0, 260)}`;
+      errors.push(`无头浏览器导出 PDF 失败 (${path.basename(browserBin)}): ${lastErr.slice(0, 260)}`);
     }
 
     const home = getHomeDir();
@@ -1077,24 +1178,34 @@ export async function renderHtmlToPdf(htmlContent, pdfPath, options = {}) {
       ].find((p) => fs.existsSync(p)) ||
       '';
     if (weasy) {
-      const { code, stderr } = await spawnAsync(weasy, [tmpHtml, pdfPath], options.timeoutMs || 25000);
-      if (code === 0 && isValidPdfFile(pdfPath)) {
-        return { engine: 'weasyprint' };
+      try {
+        try { fs.rmSync(tmpPdf, { force: true }); } catch {}
+        const { code, stderr } = await spawnAsync(weasy, [tmpHtml, tmpPdf], options.timeoutMs || 25000);
+        if (code === 0 && commitPdf()) {
+          return { engine: 'weasyprint' };
+        }
+        errors.push(`weasyprint 导出 PDF 失败: ${(stderr || `exit ${code}`).slice(0, 260)}`);
+      } catch (err) {
+        errors.push(`weasyprint 导出 PDF 失败: ${String(err?.message || err).slice(0, 260)}`);
       }
-      throw new Error(`weasyprint 导出 PDF 失败: ${(stderr || `exit ${code}`).slice(0, 260)}`);
     }
 
     const wk = whichBinary(['wkhtmltopdf']);
     if (wk) {
-      const { code, stderr } = await spawnAsync(wk, ['--encoding', 'utf-8', '--quiet', tmpHtml, pdfPath], options.timeoutMs || 25000);
-      if (code === 0 && isValidPdfFile(pdfPath)) {
-        return { engine: 'wkhtmltopdf' };
+      try {
+        try { fs.rmSync(tmpPdf, { force: true }); } catch {}
+        const { code, stderr } = await spawnAsync(wk, ['--encoding', 'utf-8', '--quiet', tmpHtml, tmpPdf], options.timeoutMs || 25000);
+        if (code === 0 && commitPdf()) {
+          return { engine: 'wkhtmltopdf' };
+        }
+        errors.push(`wkhtmltopdf 导出 PDF 失败: ${(stderr || `exit ${code}`).slice(0, 260)}`);
+      } catch (err) {
+        errors.push(`wkhtmltopdf 导出 PDF 失败: ${String(err?.message || err).slice(0, 260)}`);
       }
-      throw new Error(`wkhtmltopdf 导出 PDF 失败: ${(stderr || `exit ${code}`).slice(0, 260)}`);
     }
 
-    if (browserErr) {
-      throw new Error(browserErr);
+    if (errors.length) {
+      throw new Error(errors.join('；'));
     }
 
     throw new Error(
@@ -1278,6 +1389,7 @@ export async function exportThreadDocument({
   exportDir = '',
   homeDir = '',
   overwrite = false,
+  confineToDir = '',
   includeCommentary = false,
   totalTurns = undefined,
   appHtml = '',
@@ -1293,6 +1405,7 @@ export async function exportThreadDocument({
     exportDir,
     homeDir,
     overwrite,
+    confineToDir,
   });
 
   fs.mkdirSync(path.dirname(finalPath), { recursive: true });
@@ -1309,7 +1422,7 @@ export async function exportThreadDocument({
 
   if (formatMeta.canonical === 'markdown') {
     const md = formatThreadMarkdown(thread, turns, commonOpts);
-    fs.writeFileSync(finalPath, md, 'utf8');
+    writeExportFileAtomic(finalPath, md, { overwrite });
   } else if (formatMeta.canonical === 'html') {
     const html = formatThreadHtml(thread, turns, {
       ...commonOpts,
@@ -1317,7 +1430,7 @@ export async function exportThreadDocument({
       katexCss,
       searchRoots,
     });
-    fs.writeFileSync(finalPath, html, 'utf8');
+    writeExportFileAtomic(finalPath, html, { overwrite });
   } else if (formatMeta.canonical === 'pdf') {
     const html = formatThreadHtml(thread, turns, {
       ...commonOpts,

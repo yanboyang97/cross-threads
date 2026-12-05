@@ -12,6 +12,7 @@ import {
   parseSshConfig,
   removeManagedHost,
   saveHostRegistry,
+  updateManagedHostStatus,
   upsertManagedHost,
 } from '../src/sshHosts.mjs';
 import { resolveEnabledHost, resolveHost, resolveKnownHost } from '../src/sshRemote.mjs';
@@ -274,6 +275,84 @@ test('discoverSshHosts and resolveHost keep aliases with different jump hosts or
     assert.equal(resolveHost(dataDir, 'prod-app', opts), null);
     assert.equal(resolveEnabledHost(dataDir, 'prod-app', opts), null);
     assert.equal(resolveKnownHost(dataDir, 'prod-app', opts)?.enabled, false);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('host registry prevents status races, corrupt-file resets, and duplicate-label deletions', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cross-threads-ssh-reg-'));
+  try {
+    const sshConfigPath = path.join(tmpRoot, 'ssh_config');
+    const dataDir = path.join(tmpRoot, 'data');
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.writeFileSync(sshConfigPath, '', 'utf8');
+    const opts = { sshConfigPath, homeDir: tmpRoot };
+
+    // Seed two hosts sharing the exact same display label
+    saveHostRegistry(dataDir, {
+      version: 1,
+      hosts: [
+        {
+          id: 'alice@198.51.100.1:22',
+          label: 'GPU Server',
+          sshAlias: 'gpu-a',
+          hostName: '198.51.100.1',
+          user: 'alice',
+          port: 22,
+          aliases: ['gpu-a'],
+          enabled: false,
+          custom: true,
+        },
+        {
+          id: 'alice@198.51.100.2:22',
+          label: 'GPU Server',
+          sshAlias: 'gpu-b',
+          hostName: '198.51.100.2',
+          user: 'alice',
+          port: 22,
+          aliases: ['gpu-b'],
+          enabled: true,
+          custom: true,
+        },
+      ],
+    });
+
+    // 1. updateManagedHostStatus with requireEnabled=true MUST NOT re-enable a disabled host
+    const disabledAttempt = updateManagedHostStatus(
+      dataDir,
+      'alice@198.51.100.1:22',
+      { lastSyncedAt: 123456, lastError: '' },
+      { requireEnabled: true, options: opts }
+    );
+    assert.equal(disabledAttempt.updated, false);
+    const afterDisabledAttempt = loadHostRegistry(dataDir, opts);
+    assert.equal(afterDisabledAttempt.hosts.find((h) => h.id === 'alice@198.51.100.1:22')?.enabled, false);
+
+    // 2. updateManagedHostStatus MUST NOT re-add a removed host
+    const removedAttempt = updateManagedHostStatus(
+      dataDir,
+      'ghost@198.51.100.99:22',
+      { lastSyncedAt: 123456 },
+      { requireEnabled: false, options: opts }
+    );
+    assert.equal(removedAttempt.updated, false);
+    assert.equal(loadHostRegistry(dataDir, opts).hosts.some((h) => h.id === 'ghost@198.51.100.99:22'), false);
+
+    // 3. removeManagedHost deletes ONLY the matching id (never another host sharing the same label)
+    const afterRm = removeManagedHost(dataDir, 'alice@198.51.100.1:22', opts);
+    assert.equal(afterRm.hosts.length, 1);
+    assert.equal(afterRm.hosts[0].id, 'alice@198.51.100.2:22');
+    // Removing by a shared label string must NOT wipe unrelated hosts
+    const afterLabelRm = removeManagedHost(dataDir, 'GPU Server', opts);
+    assert.equal(afterLabelRm.hosts.length, 1);
+
+    // 4. Corrupt remote-hosts.json MUST fail closed (no auto-re-enable) and MUST NOT overwrite the corrupt file
+    const corruptPath = path.join(dataDir, 'remote-hosts.json');
+    fs.writeFileSync(corruptPath, '{not valid json', 'utf8');
+    const corruptReg = loadHostRegistry(dataDir, opts);
+    assert.deepEqual(corruptReg.hosts, [], 'Corrupt registry must fail closed with zero enabled hosts');
+    assert.equal(fs.readFileSync(corruptPath, 'utf8'), '{not valid json', 'Corrupt registry file must not be overwritten');
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

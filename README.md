@@ -106,11 +106,11 @@ Click the **🌐** button in the top-right corner of the Cross Threads sidebar t
 | :--- | :--- | :--- |
 | `open_threads_panel` | App + Model | Opens the unified Antigravity + Codex sidebar (`ui://cross-threads/app.html`). |
 | `list_projects` | Model | Lists unified projects across local and enabled SSH remote hosts. |
-| `list_threads` | Model | Lists conversations filtered by `host`, `project`, `source`, or `query`. |
-| `search_threads` | Model | Searches 100% of titles/summaries plus paged message contents across local and enabled SSH remote hosts, reporting actual scan coverage, failed hosts, and `nextScanOffset`. |
-| `read_thread` | Model | Reads clean user/assistant turns, extracted link indexes, and formatted citations with unified `maxChars` budgeting and `startTurnIndex` / `turnIndices` pagination. |
-| `read_linked_file` | Model | Strictly read-only follower for local & enabled SSH remote files, directories, images, and PDFs within per-host allowed roots, with realpath symlink & credential protection. |
-| `export_thread` | Model | Exports any local or enabled SSH remote conversation (or selected turns) to Markdown (`.md`), offline HTML (`.html`), or A4 PDF (`.pdf`). |
+| `list_threads` | Model | Lists conversations filtered by `host`, `project`, `source`, or `query`, with `offset` / `limit` pagination. |
+| `search_threads` | Model | Searches 100% of titles/summaries plus paged message contents across local and enabled SSH remote hosts, reporting actual scan coverage, failed hosts, `metaOffset`, and per-host `hostScanOffsets`. |
+| `read_thread` | Model | Reads clean user/assistant turns (including compressed `.jsonl.zst` Codex rollouts), extracted link indexes, and formatted citations with unified `maxChars` budgeting and `startTurnIndex` / `turnIndices` pagination. |
+| `read_linked_file` | Model | Strictly read-only follower for local & enabled SSH remote files, directories, images, and PDFs within per-host allowed roots, with lexical UNC/root pre-checks, realpath symlink & credential protection. |
+| `export_thread` | Model | Exports any local or enabled SSH remote conversation (or selected turns) inside the configured export directory without overwriting existing files to Markdown (`.md`), offline HTML (`.html`), or A4 PDF (`.pdf`). |
 | `manage_remote_hosts` | Model *(local only)* | Lists configured/discovered SSH hosts or syncs an already-enabled host (host onboarding, removal, deploy, and uninstall require confirmation in the 🌐 sidebar UI). |
 
 ---
@@ -137,8 +137,9 @@ cross-threads/
 │   └── deploy.mjs              # Cross-platform local installer/uninstaller for AGY & Codex
 ├── src/
 │   ├── agyReader.mjs           # Read-only Antigravity project/thread/transcript indexer
-│   ├── codexReader.mjs         # Read-only Codex Desktop project/thread/history/rollout indexer
-│   ├── links.mjs               # Browser + Node link parser, normalizer & thread link extractor
+│   ├── codexReader.mjs         # Read-only Codex Desktop project/thread/history/rollout (.jsonl & .jsonl.zst) indexer
+│   ├── exporter.mjs            # Safe Markdown, offline HTML (KaTeX) & A4 PDF conversation exporter
+│   ├── links.mjs               # Linear-time browser + Node link parser, normalizer & thread link extractor
 │   ├── fileReader.mjs          # Safe read-only local file/PDF/image/dir reader & local opener
 │   ├── paths.mjs               # Windows + POSIX path & file:/// URI normalizer
 │   ├── sqliteCompat.mjs        # Node 22.5+ node:sqlite / Python 3 sqlite3 read-only fallback

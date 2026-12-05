@@ -15,7 +15,7 @@ import { buildReadThreadPointerCall } from '../src/ui/controller.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const serverPath = path.resolve(__dirname, '..', 'dist', 'server.mjs');
 
-test('bundled dist/server.mjs exposes v0.5.4 MCP tools, read_linked_file, export_thread, SSH manager, MCP App entrypoints, and ui:// HTML resource', async () => {
+test('bundled dist/server.mjs exposes v0.5.5 MCP tools, read_linked_file, export_thread, SSH manager, MCP App entrypoints, and ui:// HTML resource', async () => {
   const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'cross-threads-mcp-'));
   const allowedDir = path.join(tmpData, 'allowed-project');
   const outsideDir = path.join(tmpData, 'outside-dir');
@@ -98,7 +98,7 @@ test('bundled dist/server.mjs exposes v0.5.4 MCP tools, read_linked_file, export
     const callRes = await client.callTool({ name: 'open_threads_panel', arguments: {} });
     assert.ok(!callRes.isError, 'open_threads_panel({}) should not error');
     assert.ok(callRes.structuredContent, 'structuredContent must be returned');
-    assert.equal(callRes.structuredContent.version, '0.5.4');
+    assert.equal(callRes.structuredContent.version, '0.5.5');
     assert.equal(callRes.structuredContent.localOnly, false);
     assert.ok(Array.isArray(callRes.structuredContent.projects));
     assert.ok(Array.isArray(callRes.structuredContent.threads));
@@ -181,6 +181,18 @@ test('bundled dist/server.mjs exposes v0.5.4 MCP tools, read_linked_file, export
       arguments: { target: path.join(allowedDir, '.env') },
     });
     assert.equal(blockedRes.isError, true);
+
+    // Verify SVG file returns kind=image WITHOUT unsupported inline image/svg+xml block
+    const svgFile = path.join(allowedDir, 'diagram.svg');
+    fs.writeFileSync(svgFile, '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"></svg>', 'utf8');
+    const svgRes = await client.callTool({
+      name: 'read_linked_file',
+      arguments: { target: svgFile },
+    });
+    assert.ok(!svgRes.isError);
+    assert.equal(svgRes.structuredContent.kind, 'image');
+    assert.equal(svgRes.structuredContent.hasInlineImage, false);
+    assert.ok(!svgRes.content.some((c) => c.type === 'image'), 'SVG must not be emitted as inline model image block');
   } finally {
     await client.close();
     fs.rmSync(tmpData, { recursive: true, force: true });
@@ -193,7 +205,7 @@ test('bundled dist/server.mjs supports --local-only mode and --smoke-test for re
   });
   const smoke = JSON.parse(smokeRaw.trim());
   assert.equal(smoke.ok, true);
-  assert.equal(smoke.version, '0.5.4');
+  assert.equal(smoke.version, '0.5.5');
 
   const transport = new StdioClientTransport({
     command: process.execPath,
@@ -213,6 +225,24 @@ test('bundled dist/server.mjs supports --local-only mode and --smoke-test for re
     assert.deepEqual(callRes.structuredContent.remoteGroups, []);
   } finally {
     await client.close();
+  }
+
+  // Verify --no-app-tools omits app_* internal tools for non-UI CLI clients
+  const noAppTransport = new StdioClientTransport({
+    command: process.execPath,
+    args: [serverPath, '--local-only', '--no-app-tools'],
+    stderr: 'pipe',
+  });
+  const noAppClient = new Client({ name: 'test-client-noapp', version: '1.0.0' }, {});
+  await noAppClient.connect(noAppTransport);
+  try {
+    const toolsRes = await noAppClient.listTools();
+    const names = toolsRes.tools.map((t) => t.name);
+    assert.ok(names.includes('list_threads'));
+    assert.ok(names.includes('read_thread'));
+    assert.ok(!names.some((n) => n.startsWith('app_')), '--no-app-tools must omit all app_* tools');
+  } finally {
+    await noAppClient.close();
   }
 });
 
@@ -513,7 +543,7 @@ test('in-memory MCP enforces enabled-host checks, confirmed UI deploy/uninstall,
         },
         deployRemoteHost: async (h) => {
           invokedHosts.push(`deploy:${h.sshAlias}`);
-          return { ok: true, version: '0.5.4' };
+          return { ok: true, version: '0.5.5' };
         },
         uninstallRemoteHost: async (h) => {
           invokedHosts.push(`uninstall:${h.sshAlias}`);
@@ -624,6 +654,16 @@ test('in-memory MCP enforces enabled-host checks, confirmed UI deploy/uninstall,
         arguments: { allowedReadDirs: { local: [path.join(tmpRoot, '.ssh')] } },
       });
       assert.equal(badPref.isError, true);
+
+      // 6. manage_remote_hosts(action=list) strips proxyCommand from model-visible output
+      const hostList = await client.callTool({
+        name: 'manage_remote_hosts',
+        arguments: { action: 'list' },
+      });
+      assert.ok(!hostList.isError);
+      for (const h of [...(hostList.structuredContent.managed || []), ...(hostList.structuredContent.available || [])]) {
+        assert.equal('proxyCommand' in h, false, 'proxyCommand must not be exposed to model');
+      }
     } finally {
       await client.close();
       await server.close();

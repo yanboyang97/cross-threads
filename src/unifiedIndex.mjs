@@ -59,7 +59,7 @@ export function buildUnifiedIndex(options = {}) {
   // Map normalized root pathKey -> unified project object
   const projectMap = new Map();
 
-  const upsertProject = (rootPath, name, source) => {
+  const upsertProject = (rootPath, name, source, { isAdHoc = false } = {}) => {
     const norm = normalizeFsPath(rootPath);
     const key = pathKey(norm);
     if (!key) return null;
@@ -75,11 +75,15 @@ export function buildUnifiedIndex(options = {}) {
         codexCount: 0,
         totalCount: 0,
         latestUpdatedAt: 0,
+        isAdHoc,
       };
       projectMap.set(key, entry);
-    } else if (name && name !== entry.name && !entry.aliases.includes(name)) {
-      // Prefer AGY name or shorter human-friendly name, keep others as alias
-      entry.aliases.push(name);
+    } else {
+      if (!isAdHoc) entry.isAdHoc = false;
+      if (name && name !== entry.name && !entry.aliases.includes(name)) {
+        // Prefer AGY name or shorter human-friendly name, keep others as alias
+        entry.aliases.push(name);
+      }
     }
     if (!entry.sources.includes(source)) {
       entry.sources.push(source);
@@ -90,20 +94,19 @@ export function buildUnifiedIndex(options = {}) {
   for (const p of agyProjects) {
     if (p.isSidecar) continue;
     for (const r of p.roots) {
-      upsertProject(r, p.name, 'agy');
+      upsertProject(r, p.name, 'agy', { isAdHoc: false });
     }
   }
   for (const p of codexProjects) {
     for (const r of p.roots) {
-      upsertProject(r, p.name, 'codex');
+      upsertProject(r, p.name, 'codex', { isAdHoc: false });
     }
   }
 
-  // Sort known roots longest-first so nested folders match the deepest registered project
-  const sortedRoots = () =>
-    Array.from(projectMap.values()).sort((a, b) => b.key.length - a.key.length);
-
-  let rootsList = sortedRoots();
+  // Only explicitly registered projects participate in containment matching (longest-first).
+  // Ad-hoc thread cwds match strictly by exact pathKey so grouping is order-independent
+  // and broad directories (e.g. Desktop, /home/user/work) never swallow unrelated subfolders.
+  const registeredRoots = Array.from(projectMap.values()).sort((a, b) => b.key.length - a.key.length);
 
   const generalProject = {
     key: GENERAL_PROJECT_KEY,
@@ -115,6 +118,7 @@ export function buildUnifiedIndex(options = {}) {
     codexCount: 0,
     totalCount: 0,
     latestUpdatedAt: 0,
+    isAdHoc: false,
   };
 
   const assignThreadProject = (thread) => {
@@ -123,15 +127,22 @@ export function buildUnifiedIndex(options = {}) {
       return generalProject;
     }
 
-    for (const proj of rootsList) {
+    for (const proj of registeredRoots) {
       if (isPathInside(candidatePath, proj.path)) {
         return proj;
       }
     }
 
-    // Ad-hoc real project directory not explicitly listed in config/projects
-    const created = upsertProject(candidatePath, thread.sourceProjectName || basenamePretty(candidatePath), thread.source);
-    rootsList = sortedRoots();
+    // Ad-hoc real project directory not explicitly listed in config/projects (matched by exact pathKey only)
+    const exactKey = pathKey(candidatePath);
+    const existingAdHoc = exactKey ? projectMap.get(exactKey) : null;
+    if (existingAdHoc) return existingAdHoc;
+    const created = upsertProject(
+      candidatePath,
+      thread.sourceProjectName || basenamePretty(candidatePath),
+      thread.source,
+      { isAdHoc: true }
+    );
     return created || generalProject;
   };
 
@@ -248,10 +259,11 @@ export function listUnifiedThreads(params = {}, options = {}) {
 
   const resolvedProjectKey = params.project ? matchProjectKey(index.projects, params.project) : '';
   const query = (params.query || '').trim().toLowerCase();
-  const limit = Math.min(Math.max(Number(params.limit) || 60, 1), 200);
+  const limit = Math.min(Math.max(Number(params.limit) || 60, 1), 500);
+  const offset = Math.max(0, Math.floor(Number(params.offset) || 0));
 
   let filtered = index.threads;
-  if (params.project && params.project !== 'all') {
+  if (params.project && params.project !== 'all' && params.project !== '*') {
     if (resolvedProjectKey) {
       filtered = filtered.filter((t) => t.projectKey === resolvedProjectKey);
     } else {
@@ -275,14 +287,21 @@ export function listUnifiedThreads(params = {}, options = {}) {
     );
   }
 
+  const sliced = filtered.slice(offset, offset + limit);
   return {
     projects: index.projects,
     activeProjectKey: resolvedProjectKey,
-    threads: filtered.slice(0, limit),
+    threads: sliced,
     totalMatching: filtered.length,
+    offset,
+    hasMore: offset + sliced.length < filtered.length,
     errors: index.errors,
     stats: index.stats,
   };
+}
+
+function isSafeThreadId(id) {
+  return typeof id === 'string' && /^[A-Za-z0-9._-]+$/.test(id) && !id.includes('..');
 }
 
 export function readUnifiedThread(params = {}, options = {}) {
@@ -297,16 +316,26 @@ export function readUnifiedThread(params = {}, options = {}) {
     } else if (threadUriMatch) {
       source = source || threadUriMatch[1].toLowerCase();
       id = threadUriMatch[2];
-    } else if (!source && trimmed.includes(':')) {
+    } else if (trimmed.includes(':')) {
       const idx = trimmed.indexOf(':');
-      const maybe = trimmed.slice(0, idx);
+      const maybe = trimmed.slice(0, idx).toLowerCase();
       if (maybe === 'agy' || maybe === 'codex') {
-        source = maybe;
+        // Always strip matching `agy:` / `codex:` prefix even when `source` is explicitly provided
+        source = source || maybe;
         id = trimmed.slice(idx + 1);
+      } else {
+        id = trimmed;
       }
     } else {
       id = trimmed;
     }
+  }
+
+  if (!id) {
+    throw new Error('Missing required parameter: id');
+  }
+  if (!isSafeThreadId(id)) {
+    throw new Error(`无效的对话 ID 格式: ${id}`);
   }
 
   const index = buildUnifiedIndex({
@@ -320,8 +349,8 @@ export function readUnifiedThread(params = {}, options = {}) {
     (t) => (source ? t.source === source && t.id === id : t.id === id)
   );
   const resolvedSource = thread?.source || source;
-  if (!resolvedSource || !id) {
-    throw new Error('Missing required parameters: source ("agy" | "codex") and id');
+  if (!resolvedSource) {
+    throw new Error(`未找到对话: ${id}（若为未索引对话，请指定 source="agy" 或 "codex"）`);
   }
 
   const hasExplicitTurnIndices = Array.isArray(params.turnIndices) && params.turnIndices.length > 0;
@@ -333,6 +362,11 @@ export function readUnifiedThread(params = {}, options = {}) {
       : readCodexTranscript(id, { ...options, includeCommentary });
 
   const allTurns = transcript.turns || [];
+  const canonicalTotalTurns = transcript.canonicalTotalTurns ?? allTurns.length;
+  if (!thread && allTurns.length === 0 && canonicalTotalTurns === 0) {
+    throw new Error(`未找到对话: ${resolvedSource}:${id}`);
+  }
+
   const mode = params.mode || 'full'; // 'digest' | 'recent' | 'full'
   const maxChars = Math.min(Math.max(Number(params.maxChars) || 32000, 1000), 120000);
   const startTurnIndex =
@@ -374,12 +408,15 @@ export function readUnifiedThread(params = {}, options = {}) {
     mode,
     maxChars,
     totalTurns: allTurns.length,
+    canonicalTotalTurns,
+    includeCommentary,
     applyBudgetToTurns,
   });
 
   return {
     thread: threadMeta,
     totalTurns: allTurns.length,
+    canonicalTotalTurns,
     turns: applyBudgetToTurns ? budgeted.turns : selectedTurns,
     returnedTurns: applyBudgetToTurns ? budgeted.turns.length : selectedTurns.length,
     truncated: budgeted.truncated,
@@ -432,6 +469,14 @@ export function budgetThreadTurnsAndCitation(thread, selectedTurns, options = {}
   ];
   if (options.totalTurns && selectedTurns.length < options.totalTurns) {
     headerLines.push(`摘选范围: 共 ${options.totalTurns} 条消息，当前范围 ${selectedTurns.length} 条`);
+  }
+  if (
+    options.includeCommentary === false &&
+    options.canonicalTotalTurns &&
+    options.canonicalTotalTurns > (options.totalTurns ?? selectedTurns.length)
+  ) {
+    const hidden = options.canonicalTotalTurns - (options.totalTurns ?? selectedTurns.length);
+    headerLines.push(`过程说明: 已折叠 ${hidden} 条中间过程消息（传入 includeCommentary=true 可查看完整 ${options.canonicalTotalTurns} 轮）`);
   }
   if (thread.memorySummary && selectedTurns.length === 0) {
     const sumBudget = Math.max(120, maxChars - headerLines.join('\n').length - 40);
@@ -492,6 +537,16 @@ export function budgetThreadTurnsAndCitation(thread, selectedTurns, options = {}
     );
 
     if (rawText.length > maxTurnText) {
+      // If we already placed at least one turn on this page, stop BEFORE this turn and point nextTurnIndex
+      // to it so its remaining content is never silently dropped during pagination.
+      if (budgetedTurns.length > 0) {
+        truncated = true;
+        nextTurnIndex = t.index;
+        if (usedBody + pageHint.length <= bodyBudget + 40) {
+          parts.push(pageHint);
+        }
+        break;
+      }
       const suffix = '\n...(单条内容已截断)';
       const cutLen = Math.max(16, maxTurnText - suffix.length);
       const trimmedText = rawText.slice(0, cutLen) + suffix;
@@ -560,6 +615,22 @@ export function formatThreadCitation(thread, turns, options = {}) {
   return budgetThreadTurnsAndCitation(thread, turns, { ...options, applyBudgetToTurns: false }).formattedCitation;
 }
 
+function findCaseInsensitiveMatchIndex(original, query) {
+  if (!original || !query) return -1;
+  const origLower = original.toLowerCase();
+  const qLower = query.toLowerCase();
+  const idx = origLower.indexOf(qLower);
+  if (idx < 0) return -1;
+  if (origLower.length === original.length) return idx;
+  // Fallback for Unicode characters whose lowercase length differs (e.g. Turkish İ)
+  try {
+    const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const m = original.match(new RegExp(escaped, 'i'));
+    if (m && typeof m.index === 'number') return m.index;
+  } catch {}
+  return Math.min(idx, Math.max(0, original.length - 1));
+}
+
 export function searchUnifiedThreads(params = {}, options = {}) {
   const query = (params.query || '').trim();
   if (!query) {
@@ -568,6 +639,8 @@ export function searchUnifiedThreads(params = {}, options = {}) {
   const qLower = query.toLowerCase();
   const limit = Math.min(Math.max(Number(params.limit) || 20, 1), 60);
   const scanOffset = Math.max(0, Number(params.scanOffset) || 0);
+  const metaOffset = Math.max(0, Number(params.metaOffset) || 0);
+  const skipMetadata = params.skipMetadata === true || scanOffset > 0;
   const scanContentLimit = Math.min(Math.max(Number(params.scanLimit) || 50, 5), 200);
   const source = params.source === 'agy' || params.source === 'codex' ? params.source : 'all';
 
@@ -595,7 +668,7 @@ export function searchUnifiedThreads(params = {}, options = {}) {
     candidates = candidates.filter((t) => t.source === source);
   }
 
-  const matches = [];
+  const allMetaMatches = [];
   const metaSeen = new Set();
 
   // Pass 1: full metadata / title / preview / memorySummary / id scan (100% of candidates)
@@ -603,13 +676,23 @@ export function searchUnifiedThreads(params = {}, options = {}) {
     const haystack = `${t.title}\n${t.preview}\n${t.memorySummary || ''}\n${t.id}`.toLowerCase();
     if (haystack.includes(qLower)) {
       metaSeen.add(t.uid);
-      if (scanOffset === 0) {
-        matches.push({
-          ...t,
-          matchType: 'metadata',
-          snippet: t.preview || t.title,
-        });
-      }
+      allMetaMatches.push({
+        ...t,
+        matchType: 'metadata',
+        snippet: t.preview || t.title,
+      });
+    }
+  }
+
+  const matches = [];
+  let hasMoreMetadata = false;
+  let nextMetaOffset = null;
+  if (!skipMetadata) {
+    const metaPage = allMetaMatches.slice(metaOffset, metaOffset + limit);
+    matches.push(...metaPage);
+    if (metaOffset + metaPage.length < allMetaMatches.length) {
+      hasMoreMetadata = true;
+      nextMetaOffset = metaOffset + metaPage.length;
     }
   }
 
@@ -627,14 +710,15 @@ export function searchUnifiedThreads(params = {}, options = {}) {
     try {
       const tr =
         t.source === 'agy'
-          ? readAgyTranscript(t.id, options)
+          ? readAgyTranscript(t.id, { ...options, includeCommentary: false })
           : readCodexTranscript(t.id, { ...options, includeCommentary: false });
       for (const turn of tr.turns || []) {
-        const idx = (turn.text || '').toLowerCase().indexOf(qLower);
+        const text = turn.text || '';
+        const idx = findCaseInsensitiveMatchIndex(text, query);
         if (idx >= 0) {
           const start = Math.max(0, idx - 60);
-          const end = Math.min(turn.text.length, idx + query.length + 120);
-          const snippet = (start > 0 ? '…' : '') + turn.text.slice(start, end).replace(/\s+/g, ' ') + (end < turn.text.length ? '…' : '');
+          const end = Math.min(text.length, idx + query.length + 120);
+          const snippet = (start > 0 ? '…' : '') + text.slice(start, end).replace(/\s+/g, ' ') + (end < text.length ? '…' : '');
           matches.push({
             ...t,
             matchType: 'content',
@@ -651,6 +735,9 @@ export function searchUnifiedThreads(params = {}, options = {}) {
 
   const contentScannedThrough = Math.min(scanOffset + scanned, bodyCandidates.length);
   const hasMoreContent = contentScannedThrough < bodyCandidates.length;
+  // When metadata filled `limit` on offset 0 (`scanned === 0`), callers must pass `skipMetadata: true`
+  // to scan body candidates starting at 0 without looping endlessly on the same metadata page.
+  const nextScanRequiresSkipMetadata = hasMoreContent && contentScannedThrough === scanOffset;
 
   return {
     projects: index.projects,
@@ -662,12 +749,16 @@ export function searchUnifiedThreads(params = {}, options = {}) {
       totalCandidates: candidates.length,
       metadataScanned: candidates.length,
       metadataMatches: metaSeen.size,
+      metadataOffset: skipMetadata ? metaSeen.size : metaOffset,
+      hasMoreMetadata,
+      nextMetaOffset,
       contentEligible: bodyCandidates.length,
       contentScanOffset: scanOffset,
       contentScanned: scanned,
       contentScannedThrough,
       hasMoreContent,
       nextScanOffset: hasMoreContent ? contentScannedThrough : null,
+      nextScanRequiresSkipMetadata,
       stoppedEarlyByLimit,
     },
     stats: index.stats,

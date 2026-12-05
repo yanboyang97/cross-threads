@@ -1,7 +1,24 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { getHomeDir, normalizeFsPath, pathKey, safeTimeMs } from './paths.mjs';
 import { querySqliteReadOnly } from './sqliteCompat.mjs';
+
+const HAS_ZSTD = typeof zlib.zstdDecompressSync === 'function';
+const MAX_ZSTD_COMPRESSED_BYTES = 128 * 1024 * 1024;
+
+function resolveReadableRollout(rolloutPath) {
+  const norm = normalizeFsPath(rolloutPath || '');
+  if (!norm) return null;
+  if (fs.existsSync(norm)) {
+    const compressed = norm.toLowerCase().endsWith('.zst');
+    return { path: norm, compressed };
+  }
+  if (!norm.toLowerCase().endsWith('.zst') && fs.existsSync(`${norm}.zst`)) {
+    return { path: `${norm}.zst`, compressed: true };
+  }
+  return null;
+}
 
 function getCodexDir(options = {}) {
   if (options.codexDir) return options.codexDir;
@@ -67,26 +84,34 @@ export function readCodexThreads(options = {}) {
   const codexDir = getCodexDir(options);
   const dbPath = path.join(codexDir, 'state_5.sqlite');
   const threads = [];
-  if (!fs.existsSync(dbPath)) return threads;
+
+  // Introspect columns via querySqliteReadOnly so EPERM/EACCES propagates and schema drift degrades gracefully
+  const colRows = querySqliteReadOnly(dbPath, 'PRAGMA table_info(threads)');
+  if (!colRows.length) return threads;
+  const colSet = new Set(colRows.map((c) => String(c.name || '')));
+  if (!colSet.has('id')) {
+    throw new Error('Codex threads table is missing required id column');
+  }
 
   const memorySummaries = readCodexMemorySummaries(codexDir);
+  const colExpr = (name, fallback) => (colSet.has(name) ? name : `${fallback} AS ${name}`);
+  const orderCol = colSet.has('updated_at') ? 'updated_at' : (colSet.has('created_at') ? 'created_at' : 'id');
 
   const rows = querySqliteReadOnly(
     dbPath,
     `
       SELECT
         id,
-        rollout_path,
-        created_at,
-        updated_at,
-        source,
-        cwd,
-        title,
-        tokens_used,
-        has_user_event,
-        archived
+        ${colExpr('rollout_path', "''")},
+        ${colExpr('created_at', '0')},
+        ${colExpr('updated_at', '0')},
+        ${colExpr('source', "''")},
+        ${colExpr('cwd', "''")},
+        ${colExpr('title', "''")},
+        ${colExpr('tokens_used', '0')},
+        ${colExpr('archived', '0')}
       FROM threads
-      ORDER BY updated_at DESC
+      ORDER BY ${orderCol} DESC
     `
   );
 
@@ -97,6 +122,7 @@ export function readCodexThreads(options = {}) {
 
     const normCwd = normalizeFsPath(row.cwd || '');
     const normRollout = normalizeFsPath(row.rollout_path || '');
+    const readableRollout = resolveReadableRollout(normRollout);
     const rawTitle = cleanCodexUserText(row.title || '').replace(/\s+/g, ' ').trim();
     const title = rawTitle
       ? (rawTitle.length > 90 ? rawTitle.slice(0, 90) + '…' : rawTitle)
@@ -114,13 +140,13 @@ export function readCodexThreads(options = {}) {
       memorySummary: memSummary,
       projectPath: normCwd,
       workspacePaths: normCwd ? [normCwd] : [],
-      rolloutPath: normRollout,
+      rolloutPath: readableRollout ? readableRollout.path : normRollout,
       updatedAt: safeTimeMs(row.updated_at),
       createdAt: safeTimeMs(row.created_at),
       tokensUsed: Number(row.tokens_used || 0),
       archived: Boolean(row.archived),
       isSubagent,
-      hasTranscript: Boolean(normRollout && fs.existsSync(normRollout)),
+      hasTranscript: Boolean(readableRollout),
       codexSource: row.source || '',
     });
   }
@@ -174,7 +200,7 @@ export function cleanCodexUserText(text) {
     s = s.replace(/^\s*#\s*AGENTS\.md instructions for [^\r\n]*\r?\n*/i, '');
   }
 
-  // Strip known harness / IDE / system wrapper blocks
+  // Strip known harness / IDE / system wrapper blocks (avoid stripping generic user <context>/<skill> prose)
   const blockTags = [
     'environment_context',
     'app-context',
@@ -183,17 +209,17 @@ export function cleanCodexUserText(text) {
     'permissions',
     'collaboration_mode',
     'turn_aborted',
-    'skill',
     'skills_instructions',
     'system-reminder',
     'attached_files',
     'ide_context',
-    'context',
   ];
   for (const tag of blockTags) {
     const re = new RegExp(`<${tag}\\b[^>]*>[\\s\\S]*?<\\/${tag}(?:\\s+[^>]*)?>`, 'gi');
     s = s.replace(re, '');
   }
+  // Only strip Codex harness <skill> injections containing <name> and <path>
+  s = s.replace(/<skill\b[^>]*>[\s\S]*?<name>[\s\S]*?<path>[\s\S]*?<\/skill>/gi, '');
 
   // Strip OpenAI internal citation tokens if ever present
   s = s.replace(/\ue200[^\ue201]*\ue201/g, '');
@@ -412,10 +438,17 @@ function readCodexTurnsFromHistoryDb(codexDir, threadId) {
   if (!fs.existsSync(dbPath)) return null;
 
   try {
+    // Only project item_json for item types we actually parse (avoids loading massive commandExecution stdout blobs)
     const rows = querySqliteReadOnly(
       dbPath,
       `
-        SELECT item_type, item_json, created_at_ms
+        SELECT
+          item_type,
+          CASE
+            WHEN item_type IN ('userMessage', 'agentMessage', 'plan', 'mcpToolCall') THEN item_json
+            ELSE ''
+          END AS item_json,
+          created_at_ms
         FROM thread_items
         WHERE thread_id = ?
         ORDER BY rollout_ordinal ASC
@@ -433,13 +466,32 @@ function readCodexTurnsFromHistoryDb(codexDir, threadId) {
     };
 
     for (const row of rows) {
+      const ts = safeTimeMs(row.created_at_ms);
+
+      if (row.item_type === 'commandExecution') {
+        bumpTool('shell');
+        continue;
+      }
+      if (row.item_type === 'fileChange') {
+        bumpTool('file_edit');
+        continue;
+      }
+      if (row.item_type === 'webSearch') {
+        bumpTool('web_search');
+        continue;
+      }
+      if (row.item_type === 'imageView') {
+        bumpTool('view_image');
+        continue;
+      }
+
       let item;
       try {
-        item = JSON.parse(row.item_json);
+        item = row.item_json ? JSON.parse(row.item_json) : null;
       } catch {
         continue;
       }
-      const ts = safeTimeMs(row.created_at_ms);
+      if (!item) continue;
 
       if (row.item_type === 'userMessage') {
         const text = extractUserContentBlocks(item.content);
@@ -456,6 +508,17 @@ function readCodexTurnsFromHistoryDb(codexDir, threadId) {
         const text = extractAgentMessageText(item);
         const phase = normalizeCodexPhase(item.phase);
         if (!text) continue;
+
+        const prev = canonicalTurns[canonicalTurns.length - 1];
+        if (prev && prev.role === 'assistant' && prev.text === text) {
+          if (pendingTools.size > 0) {
+            const merged = new Map((prev.toolsUsed || []).map((t) => [t.name, t.count || 1]));
+            for (const [n, c] of pendingTools.entries()) merged.set(n, (merged.get(n) || 0) + c);
+            prev.toolsUsed = Array.from(merged.entries()).map(([name, count]) => ({ name, count }));
+            pendingTools = new Map();
+          }
+          continue;
+        }
 
         const toolsUsed = Array.from(pendingTools.entries()).map(([name, count]) => ({ name, count }));
         pendingTools = new Map();
@@ -479,16 +542,8 @@ function readCodexTurnsFromHistoryDb(codexDir, threadId) {
             toolsUsed: [],
           });
         }
-      } else if (row.item_type === 'commandExecution') {
-        bumpTool('shell');
-      } else if (row.item_type === 'fileChange') {
-        bumpTool('file_edit');
-      } else if (row.item_type === 'webSearch') {
-        bumpTool('web_search');
       } else if (row.item_type === 'mcpToolCall') {
         bumpTool(item.tool || item.name || 'mcp');
-      } else if (row.item_type === 'imageView') {
-        bumpTool('view_image');
       }
     }
 
@@ -498,30 +553,151 @@ function readCodexTurnsFromHistoryDb(codexDir, threadId) {
   }
 }
 
-function readCodexTurnsFromRollout(rolloutPath) {
-  const norm = normalizeFsPath(rolloutPath);
-  if (!norm || !fs.existsSync(norm)) return { canonicalTurns: [], sawRollback: false };
+function iteratePlainFileLines(filePath, onLine) {
+  const fd = fs.openSync(filePath, 'r');
+  const CHUNK_SIZE = 256 * 1024;
+  const buf = Buffer.allocUnsafe(CHUNK_SIZE);
+  let carry = '';
+  try {
+    while (true) {
+      const n = fs.readSync(fd, buf, 0, CHUNK_SIZE, null);
+      if (n <= 0) break;
+      carry += buf.subarray(0, n).toString('utf8');
+      let pos = 0;
+      let nl;
+      while ((nl = carry.indexOf('\n', pos)) >= 0) {
+        const line = nl > pos && carry[nl - 1] === '\r' ? carry.slice(pos, nl - 1) : carry.slice(pos, nl);
+        onLine(line);
+        pos = nl + 1;
+      }
+      carry = carry.slice(pos);
+    }
+    if (carry.length > 0) {
+      onLine(carry.endsWith('\r') ? carry.slice(0, -1) : carry);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+}
 
-  const raw = fs.readFileSync(norm, 'utf8');
-  const lines = raw.split(/\r?\n/);
-  const records = [];
+function iterateBufferLines(buf, onLine) {
+  let start = 0;
+  const len = buf.length;
+  while (start < len) {
+    let nl = buf.indexOf(10, start);
+    if (nl < 0) nl = len;
+    let end = nl;
+    if (end > start && buf[end - 1] === 13) end--;
+    if (end > start) {
+      onLine(buf.subarray(start, end).toString('utf8'));
+    }
+    start = nl + 1;
+  }
+}
+
+function iterateRolloutLines(rolloutInfo, onLine) {
+  if (!rolloutInfo || !rolloutInfo.path || !fs.existsSync(rolloutInfo.path)) return false;
+  if (rolloutInfo.compressed) {
+    if (!HAS_ZSTD) return false;
+    const st = fs.statSync(rolloutInfo.path);
+    if (st.size <= 0 || st.size > MAX_ZSTD_COMPRESSED_BYTES) return false;
+    const compressed = fs.readFileSync(rolloutInfo.path);
+    const decompressed = zlib.zstdDecompressSync(compressed);
+    iterateBufferLines(decompressed, onLine);
+    return true;
+  }
+  iteratePlainFileLines(rolloutInfo.path, onLine);
+  return true;
+}
+
+function readCodexTurnsFromRollout(rolloutPath) {
+  const rolloutInfo =
+    typeof rolloutPath === 'object' && rolloutPath?.path
+      ? rolloutPath
+      : resolveReadableRollout(rolloutPath);
+  if (!rolloutInfo) return { canonicalTurns: [], sawRollback: false, readable: false };
+
+  // Stream & pre-filter so massive tool-output / reasoning / token-usage lines are never parsed or retained
+  const compactEvents = [];
   let hasEventUserMsg = false;
 
-  for (const line of lines) {
-    if (!line.trim()) continue;
-    try {
-      const obj = JSON.parse(line);
-      records.push(obj);
-      if (obj.type === 'event_msg') {
-        const pt = obj.payload?.type;
-        const itemType = obj.payload?.item?.type;
-        if (pt === 'user_message' || (pt === 'item_completed' && (itemType === 'UserMessage' || itemType === 'userMessage'))) {
-          hasEventUserMsg = true;
-        }
+  const ok = iterateRolloutLines(rolloutInfo, (line) => {
+    if (!line || (!line.includes('"event_msg"') && !line.includes('"response_item"'))) return;
+    // Skip massive function_call_output / custom_tool_call_output / reasoning lines without JSON.parse
+    if (
+      line.includes('"function_call_output"') ||
+      line.includes('"custom_tool_call_output"') ||
+      line.includes('"token_count"') ||
+      line.includes('"reasoning"')
+    ) {
+      if (
+        !line.includes('"user_message"') &&
+        !line.includes('"agent_message"') &&
+        !line.includes('"thread_rolled_back"') &&
+        !line.includes('"task_complete"') &&
+        !line.includes('"turn_complete"') &&
+        !line.includes('"type":"message"') &&
+        !line.includes('"type": "message"')
+      ) {
+        return;
       }
-    } catch {
-      continue;
     }
+    let obj;
+    try {
+      obj = JSON.parse(line);
+    } catch {
+      return;
+    }
+    const ts = safeTimeMs(obj.timestamp);
+    const pl = obj.payload || {};
+
+    if (obj.type === 'event_msg') {
+      const pt = pl.type;
+      if (pt === 'task_started' || pt === 'turn_started' || pt === 'turn_aborted') {
+        compactEvents.push({ kind: pt, ts });
+      } else if (pt === 'user_message') {
+        hasEventUserMsg = true;
+        compactEvents.push({ kind: 'user', ts, text: extractUserMessageEventText(pl) });
+      } else if (pt === 'agent_message') {
+        compactEvents.push({ kind: 'assistant', ts, text: extractAgentMessageText(pl), phase: pl.phase });
+      } else if (pt === 'item_completed') {
+        const item = pl.item || {};
+        const it = item.type;
+        if (it === 'UserMessage' || it === 'userMessage') {
+          hasEventUserMsg = true;
+          compactEvents.push({ kind: 'user', ts, text: extractUserContentBlocks(item.content) });
+        } else if (it === 'AgentMessage' || it === 'agentMessage') {
+          compactEvents.push({ kind: 'assistant', ts, text: extractAgentMessageText(item), phase: item.phase });
+        } else if (it === 'Plan' || it === 'plan') {
+          compactEvents.push({ kind: 'assistant', ts, text: extractAgentMessageText(item), phase: 'plan' });
+        }
+      } else if (pt === 'task_complete' || pt === 'turn_complete') {
+        compactEvents.push({
+          kind: 'turn_complete',
+          ts,
+          lastMsg: pl.last_agent_message ? cleanCodexAgentText(String(pl.last_agent_message)) : '',
+        });
+      } else if (pt === 'thread_rolled_back') {
+        compactEvents.push({ kind: 'rollback', ts, numTurns: pl.num_turns ?? pl.numTurns ?? 0 });
+      }
+    } else if (obj.type === 'response_item') {
+      const pt = pl.type;
+      if (pt === 'message') {
+        if (pl.role === 'user') {
+          compactEvents.push({ kind: 'resp_user', ts, text: extractUserContentBlocks(pl.content) });
+        } else if (pl.role === 'assistant') {
+          compactEvents.push({ kind: 'assistant', ts, text: extractAgentMessageText(pl), phase: pl.phase });
+        }
+      } else if (pt === 'function_call' || pt === 'custom_tool_call') {
+        compactEvents.push({ kind: 'tool', name: pl.name || 'tool' });
+      } else if (pt === 'web_search_call') {
+        compactEvents.push({ kind: 'tool', name: 'web_search' });
+      }
+    }
+  });
+
+  if (!ok) {
+    return { canonicalTurns: [], sawRollback: false, readable: false };
   }
 
   const turnGroups = [];
@@ -623,59 +799,47 @@ function readCodexTurnsFromRollout(rolloutPath) {
     flushGroup();
     pendingTools = new Map();
     const n = Math.max(0, Math.floor(Number(numTurns) || 0));
-    if (n > 0 && turnGroups.length > 0) {
+    if (n <= 0 || turnGroups.length === 0) return;
+
+    // Match upstream Codex `drop_last_n_user_turns`: count groups containing a user message
+    // and drop from the Nth-last user group onward (ignoring trailing assistant-only groups).
+    const userGroupIndices = [];
+    for (let idx = 0; idx < turnGroups.length; idx++) {
+      if (turnGroups[idx].messages.some((m) => m.role === 'user')) {
+        userGroupIndices.push(idx);
+      }
+    }
+    if (userGroupIndices.length > 0) {
+      const dropFrom =
+        n >= userGroupIndices.length
+          ? userGroupIndices[0]
+          : userGroupIndices[userGroupIndices.length - n];
+      turnGroups.splice(dropFrom);
+    } else {
       turnGroups.splice(Math.max(0, turnGroups.length - n));
     }
   };
 
-  for (const obj of records) {
-    const ts = safeTimeMs(obj.timestamp);
-    const pl = obj.payload || {};
-
-    if (obj.type === 'event_msg') {
-      const pt = pl.type;
-      if (pt === 'task_started' || pt === 'turn_started') {
-        handleTurnStart();
-      } else if (pt === 'user_message') {
-        addUserMessage(ts, extractUserMessageEventText(pl));
-      } else if (pt === 'agent_message') {
-        addAssistantMessage(ts, extractAgentMessageText(pl), pl.phase);
-      } else if (pt === 'item_completed') {
-        const item = pl.item || {};
-        const it = item.type;
-        if (it === 'UserMessage' || it === 'userMessage') {
-          addUserMessage(ts, extractUserContentBlocks(item.content));
-        } else if (it === 'AgentMessage' || it === 'agentMessage') {
-          addAssistantMessage(ts, extractAgentMessageText(item), item.phase);
-        } else if (it === 'Plan' || it === 'plan') {
-          addAssistantMessage(ts, extractAgentMessageText(item), 'plan');
-        }
-      } else if (pt === 'task_complete' || pt === 'turn_complete') {
-        if (pl.last_agent_message) {
-          addAssistantMessage(ts, cleanCodexAgentText(String(pl.last_agent_message)), 'final', {
-            fromTaskComplete: true,
-          });
-        }
-        handleTurnEnd();
-      } else if (pt === 'turn_aborted') {
-        handleTurnEnd();
-      } else if (pt === 'thread_rolled_back') {
-        handleRollback(pl.num_turns ?? pl.numTurns ?? 0);
+  for (const ev of compactEvents) {
+    if (ev.kind === 'task_started' || ev.kind === 'turn_started') {
+      handleTurnStart();
+    } else if (ev.kind === 'user') {
+      addUserMessage(ev.ts, ev.text);
+    } else if (ev.kind === 'resp_user') {
+      if (!hasEventUserMsg) addUserMessage(ev.ts, ev.text);
+    } else if (ev.kind === 'assistant') {
+      addAssistantMessage(ev.ts, ev.text, ev.phase);
+    } else if (ev.kind === 'turn_complete') {
+      if (ev.lastMsg) {
+        addAssistantMessage(ev.ts, ev.lastMsg, 'final', { fromTaskComplete: true });
       }
-    } else if (obj.type === 'response_item') {
-      const pt = pl.type;
-      if (pt === 'message') {
-        if (pl.role === 'user' && !hasEventUserMsg) {
-          addUserMessage(ts, extractUserContentBlocks(pl.content));
-        } else if (pl.role === 'assistant') {
-          addAssistantMessage(ts, extractAgentMessageText(pl), pl.phase);
-        }
-      } else if (pt === 'function_call' || pt === 'custom_tool_call') {
-        const name = pl.name || 'tool';
-        pendingTools.set(name, (pendingTools.get(name) || 0) + 1);
-      } else if (pt === 'web_search_call') {
-        pendingTools.set('web_search', (pendingTools.get('web_search') || 0) + 1);
-      }
+      handleTurnEnd();
+    } else if (ev.kind === 'turn_aborted') {
+      handleTurnEnd();
+    } else if (ev.kind === 'rollback') {
+      handleRollback(ev.numTurns);
+    } else if (ev.kind === 'tool') {
+      pendingTools.set(ev.name, (pendingTools.get(ev.name) || 0) + 1);
     }
   }
 
@@ -688,7 +852,7 @@ function readCodexTurnsFromRollout(rolloutPath) {
     }
   }
 
-  return { canonicalTurns, sawRollback };
+  return { canonicalTurns, sawRollback, readable: true };
 }
 
 export function readCodexTranscript(threadId, options = {}) {
@@ -709,11 +873,15 @@ export function readCodexTranscript(threadId, options = {}) {
       }
     }
   }
-  const normRollout = normalizeFsPath(rolloutPath);
-  const hasRolloutFile = Boolean(normRollout && fs.existsSync(normRollout));
+  const readableRollout = resolveReadableRollout(rolloutPath);
+  const canParseRollout = Boolean(readableRollout && (!readableRollout.compressed || HAS_ZSTD));
 
-  // 2. Fast path: pre-indexed thread_history_1.sqlite ONLY when no rollout exists or index is verified complete
-  if (!hasRolloutFile || isHistoryDbCompleteForRollout(historyDbPath, threadId, normRollout)) {
+  // 2. Fast path: pre-indexed thread_history_1.sqlite when no parsable rollout exists or plain-JSONL cursor matches EOF
+  const dbIsComplete =
+    !canParseRollout ||
+    (!readableRollout.compressed && isHistoryDbCompleteForRollout(historyDbPath, threadId, readableRollout.path));
+
+  if (dbIsComplete) {
     const dbCanonical = readCodexTurnsFromHistoryDb(codexDir, threadId);
     if (dbCanonical && dbCanonical.length > 0) {
       return {
@@ -725,16 +893,20 @@ export function readCodexTranscript(threadId, options = {}) {
     }
   }
 
-  // 3. Canonical source of truth: rollout JSONL with upstream event & rollback semantics
-  if (hasRolloutFile) {
-    const { canonicalTurns, sawRollback } = readCodexTurnsFromRollout(normRollout);
-    if (canonicalTurns.length > 0 || sawRollback) {
-      return {
-        turns: filterCanonicalTurns(canonicalTurns, includeCommentary),
-        canonicalTotalTurns: canonicalTurns.length,
-        filePath: normRollout,
-        backend: 'rollout_jsonl',
-      };
+  // 3. Canonical source of truth: rollout JSONL (or .jsonl.zst) with upstream event & rollback semantics
+  if (canParseRollout) {
+    try {
+      const { canonicalTurns, sawRollback } = readCodexTurnsFromRollout(readableRollout);
+      if (canonicalTurns.length > 0 || sawRollback) {
+        return {
+          turns: filterCanonicalTurns(canonicalTurns, includeCommentary),
+          canonicalTotalTurns: canonicalTurns.length,
+          filePath: readableRollout.path,
+          backend: readableRollout.compressed ? 'rollout_zst' : 'rollout_jsonl',
+        };
+      }
+    } catch {
+      // Fall through cleanly to thread_history_1.sqlite if rollout decompression/read fails
     }
   }
 
@@ -752,7 +924,7 @@ export function readCodexTranscript(threadId, options = {}) {
   return {
     turns: [],
     canonicalTotalTurns: 0,
-    filePath: normRollout,
+    filePath: readableRollout ? readableRollout.path : normalizeFsPath(rolloutPath),
     backend: 'rollout_jsonl',
   };
 }

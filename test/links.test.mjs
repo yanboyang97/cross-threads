@@ -9,6 +9,7 @@ import {
   formatLinkedFileForAgent,
   openLocalTarget,
   readLocalLinkedFile,
+  resolveTargetFilePath,
 } from '../src/fileReader.mjs';
 import {
   classifyLinkTarget,
@@ -329,6 +330,92 @@ test('readLocalLinkedFile reads text with line anchors, directories, PNG images,
     const fakePs1 = path.join(tmpDir, 'run.ps1');
     fs.writeFileSync(fakePs1, 'echo hi', 'utf8');
     assert.throws(() => openLocalTarget({ mode: 'open', target: fakePs1 }), /不支持直接调用系统程序打开/);
+    const fakeSvg = path.join(tmpDir, 'xss.svg');
+    fs.writeFileSync(fakeSvg, '<svg xmlns="http://www.w3.org/2000/svg"></svg>', 'utf8');
+    assert.throws(() => openLocalTarget({ mode: 'open', target: fakeSvg }), /不支持直接调用系统程序打开/);
+    assert.throws(() => openLocalTarget({ mode: 'open', target: 'relative.txt' }), /需要绝对路径/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('links & fileReader handle PDF #page, markdown #heading, remote ~/, NTFS ADS, 8.3 short names, UTF-16LE BOM, and explicit endLine', () => {
+  // 1. PDF #page=N anchor & markdown #heading anchor without breaking C# or file#1.txt
+  const pdfLink = classifyLinkTarget('/docs/paper.pdf#page=4');
+  assert.equal(pdfLink.kind, 'file');
+  assert.equal(pdfLink.path, '/docs/paper.pdf');
+  assert.equal(pdfLink.page, 4);
+
+  const mdHeading = classifyLinkTarget('/docs/guide.md#getting-started');
+  assert.equal(mdHeading.kind, 'file');
+  assert.equal(mdHeading.path, '/docs/guide.md');
+
+  const csharp = classifyLinkTarget('/repo/C#/main.cs:10');
+  assert.equal(csharp.kind, 'file');
+  assert.equal(csharp.path, '/repo/C#/main.cs');
+  assert.equal(csharp.startLine, 10);
+
+  const pdfHtml = renderMarkdown('[paper](/docs/paper.pdf#page=4)');
+  assert.match(pdfHtml, /data-link-page="4"/);
+
+  // 2. Remote tilde expansion must stay deferred when expandTilde: false
+  const remoteTilde = resolveTargetFilePath('~/notes/todo.md#L5', { expandTilde: false });
+  assert.equal(remoteTilde.path, '~/notes/todo.md');
+  assert.equal(remoteTilde.startLine, 5);
+
+  // 3. Expanded secret, ADS, 8.3 short name, and UNC pre-check protections
+  assert.throws(() => assertSafeReadablePath('C:\\proj\\notes.txt::$DATA'), /备用数据流/);
+  assert.throws(() => assertSafeReadablePath('C:\\proj\\notes.txt:secret'), /备用数据流/);
+  assert.throws(() => assertSafeReadablePath('C:\\Users\\alice\\SSH~1\\config'), /短路径名/);
+  assert.throws(() => assertSafeReadablePath('C:\\proj\\ENV~1'), /短路径名/);
+  assert.doesNotThrow(() => assertSafeReadablePath('C:\\Users\\RUNNER~1\\proj\\ok.txt'));
+  assert.throws(() => assertSafeReadablePath('/repo/.git/config'), /安全策略/);
+  assert.throws(() => assertSafeReadablePath('/repo/.envrc'), /安全策略/);
+  assert.throws(() => assertSafeReadablePath('/home/alice/id_ed25519_work'), /安全策略/);
+  assert.throws(() => assertSafeReadablePath('/repo/terraform.tfstate'), /安全策略/);
+  assert.throws(() => assertSafeReadablePath('/proc/self/environ'), /安全策略/);
+
+  // 4. Lexical UNC & out-of-root pre-check rejects before touching filesystem/SMB
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cross-threads-reader-reg-'));
+  try {
+    assert.throws(
+      () =>
+        readLocalLinkedFile({
+          target: '\\\\evil.example.invalid\\share\\leak.txt',
+          enforceAllowedRoots: true,
+          allowedRoots: [tmpDir],
+        }),
+      /UNC|不在允许范围内/
+    );
+
+    // Nonexistent path outside allowedRoots gets allowlist error (not existence oracle)
+    assert.throws(
+      () =>
+        readLocalLinkedFile({
+          target: path.join(path.dirname(tmpDir), 'definitely-not-allowed-nonexistent-999.txt'),
+          enforceAllowedRoots: true,
+          allowedRoots: [tmpDir],
+        }),
+      /不在允许范围内/
+    );
+
+    // UTF-16LE BOM file (e.g. PowerShell redirection) must decode as text, not binary
+    const utf16Path = path.join(tmpDir, 'ps-log.txt');
+    const bomUtf16 = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('第一行\r\n第二行\r\n第三行', 'utf16le')]);
+    fs.writeFileSync(utf16Path, bomUtf16);
+    const read16 = readLocalLinkedFile({ target: utf16Path });
+    assert.equal(read16.kind, 'text');
+    assert.match(read16.content, /第一行/);
+    assert.match(read16.content, /第三行/);
+
+    // Explicit endLine inside budget sets truncated=false and nextStartLine=null
+    const multiLine = path.join(tmpDir, 'lines.txt');
+    fs.writeFileSync(multiLine, Array.from({ length: 20 }, (_, i) => `row-${i + 1}`).join('\n'), 'utf8');
+    const ranged = readLocalLinkedFile({ target: multiLine, startLine: 2, endLine: 4 });
+    assert.equal(ranged.truncated, false);
+    assert.equal(ranged.nextStartLine, null);
+    assert.equal(ranged.startLine, 2);
+    assert.equal(ranged.endLine, 4);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

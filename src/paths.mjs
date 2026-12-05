@@ -25,11 +25,16 @@ export function uriToLocalPath(uri) {
   if (!uri || typeof uri !== 'string') return '';
   let s = uri.trim();
   if (!s.toLowerCase().startsWith('file://')) {
+    // Ignore non-file URI schemes such as vscode-remote://, ssh://, http(s)://
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]+:\/\//.test(s)) return '';
     return normalizeFsPath(s);
   }
   try {
     const parsed = new URL(s);
     let p = decodeURIComponent(parsed.pathname || '');
+    if (parsed.hostname && parsed.hostname.toLowerCase() !== 'localhost') {
+      return normalizeFsPath('\\\\' + parsed.hostname + p.replace(/\//g, '\\'));
+    }
     if (/^\/[a-zA-Z]:/.test(p)) {
       p = p.slice(1);
     }
@@ -62,6 +67,10 @@ export function normalizeFsPath(raw) {
 
   if (isWindowsPathLike(s)) {
     s = s.replace(/\//g, '\\');
+    if (/^[a-zA-Z]:$/.test(s)) {
+      return s[0].toUpperCase() + ':\\';
+    }
+    s = path.win32.normalize(s);
     s = s.replace(/\\{2,}/g, (m, offset) => (offset === 0 ? '\\\\' : '\\'));
     if (/^[a-z]:/.test(s)) {
       s = s[0].toUpperCase() + s.slice(1);
@@ -124,26 +133,46 @@ export function isCodexQuickChatPath(normPath) {
   return /[\\/]documents[\\/]codex[\\/]\d{4}-\d{2}-\d{2}([\\/]|$)/i.test(key);
 }
 
+function normalizeEpochNumber(n) {
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  if (n >= 1e17) return Math.round(n / 1e6); // nanoseconds -> ms
+  if (n >= 1e14) return Math.round(n / 1e3); // microseconds -> ms
+  if (n < 1e12) return Math.round(n * 1000); // seconds -> ms
+  return Math.round(n); // milliseconds
+}
+
 /**
- * Parse various timestamp representations (Unix sec, Unix ms, ISO string, SQLite datetime)
- * into epoch milliseconds.
+ * Parse various timestamp representations (Unix sec/ms/us/ns, ISO string, SQLite UTC datetime,
+ * Go time.Time string) into epoch milliseconds.
  */
 export function safeTimeMs(val) {
   if (val == null || val === '') return 0;
   if (typeof val === 'bigint') {
-    const n = Number(val);
-    return n < 1e12 ? n * 1000 : n;
+    return normalizeEpochNumber(Number(val));
   }
   if (typeof val === 'number') {
-    if (!Number.isFinite(val) || val <= 0) return 0;
-    return val < 1e12 ? Math.round(val * 1000) : Math.round(val);
+    return normalizeEpochNumber(val);
   }
   if (typeof val === 'string') {
     const trimmed = val.trim();
     if (!trimmed) return 0;
     if (/^\d+(\.\d+)?$/.test(trimmed)) {
-      const n = Number(trimmed);
-      return n < 1e12 ? Math.round(n * 1000) : Math.round(n);
+      return normalizeEpochNumber(Number(trimmed));
+    }
+    // Match ISO / SQLite UTC datetime / Go time.Time (`2026-11-30 10:00:00.123456789 +0000 UTC`)
+    const m = trimmed.match(
+      /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(?:\s*(Z|[+-]\d{2}:?\d{2}))?(?:\s+[A-Za-z0-9_/+.-]+)*(?:\s+m=[+-]?\d+(?:\.\d+)?)?$/i
+    );
+    if (m) {
+      const datePart = m[1];
+      const timePart = m[2];
+      const frac = m[3] ? '.' + m[3].slice(0, 3).padEnd(3, '0') : '';
+      let tz = m[4] ? m[4].toUpperCase() : 'Z';
+      if (/^[+-]\d{4}$/.test(tz)) {
+        tz = `${tz.slice(0, 3)}:${tz.slice(3)}`;
+      }
+      const ms = Date.parse(`${datePart}T${timePart}${frac}${tz}`);
+      return Number.isFinite(ms) ? ms : 0;
     }
     let iso = trimmed.replace(' ', 'T');
     iso = iso.replace(/(\.\d{3})\d+/, '$1');

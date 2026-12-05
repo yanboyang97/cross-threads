@@ -162,3 +162,44 @@ test('isServerVersionStale and buildReloadMcpPrompt build official RefreshMcpSer
   assert.match(prompt, /v0\.5\.2/);
   assert.match(prompt, /```bash/);
 });
+
+test('runGuardedThreadOpen clears loading state, records detailError, and invokes onStateChange on error', async () => {
+  const state = {
+    selectedUid: '',
+    selectedThreadArgs: null,
+    detail: null,
+    detailError: '',
+    threadHistory: [],
+    linksDrawerOpen: false,
+    selectMode: false,
+    checkedTurns: new Set(),
+    includeCommentary: false,
+    loadingDetail: false,
+  };
+  const guard = createLatestRequestGuard();
+  let stateChanges = 0;
+  let capturedErr = null;
+
+  const res = await runGuardedThreadOpen({
+    state,
+    guard,
+    thread: { source: 'agy', id: 'broken-1', uid: 'agy:broken-1' },
+    callReadThread: async () => {
+      assert.equal(state.selectedThreadArgs?.id, 'broken-1');
+      throw new Error('remote connection refused');
+    },
+    onStateChange: () => {
+      stateChanges += 1;
+    },
+    onError: (err) => {
+      capturedErr = err;
+    },
+  });
+
+  assert.equal(res.applied, false);
+  assert.equal(res.stale, false);
+  assert.equal(state.loadingDetail, false);
+  assert.match(state.detailError, /remote connection refused/);
+  assert.equal(stateChanges, 2, 'onStateChange must fire both on loading start and on error recovery');
+  assert.match(String(capturedErr?.message || ''), /remote connection refused/);
+});

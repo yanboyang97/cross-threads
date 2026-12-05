@@ -4,8 +4,16 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 
-import { normalizeFsPath, pathKey, uriToLocalPath, isPathInside, isCodexQuickChatPath } from '../src/paths.mjs';
+import {
+  normalizeFsPath,
+  pathKey,
+  uriToLocalPath,
+  isPathInside,
+  isCodexQuickChatPath,
+  safeTimeMs,
+} from '../src/paths.mjs';
 import { readCodexTranscript } from '../src/codexReader.mjs';
 import { REMOTE_AGENT_PY } from '../src/remoteAgentPy.mjs';
 import { ensureSqliteReady } from '../src/sqliteCompat.mjs';
@@ -728,6 +736,170 @@ test('readUnifiedThread enforces unified maxChars budget across both formattedCi
       opts
     );
     assert.equal(fullView.turns[0].text.length, 50017);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('paths, safeTimeMs, zstd Codex rollouts, AGY subagent finish, ad-hoc grouping, mid-page budget, and search pagination regressions', async () => {
+  await ensureSqliteReady();
+
+  // 1. UNC URIs, non-file schemes, Windows .. collapse, and Go/SQLite/microsecond timestamps
+  assert.equal(uriToLocalPath('file://filesrv/share/docs/a.md'), '\\\\filesrv\\share\\docs\\a.md');
+  assert.equal(uriToLocalPath('vscode-remote://ssh-remote+box/home/u/app'), '');
+  assert.equal(normalizeFsPath('C:\\proj\\..\\Windows\\System32'), 'C:\\Windows\\System32');
+  assert.equal(isPathInside('C:\\proj\\..\\Windows\\System32', 'C:\\proj'), false);
+  assert.equal(safeTimeMs('2026-12-04 10:00:00'), Date.UTC(2026, 11, 4, 10, 0, 0));
+  assert.equal(safeTimeMs('2026-12-04 18:00:00.25 +0800 CST m=+12.34'), Date.UTC(2026, 11, 4, 10, 0, 0, 250));
+  assert.equal(safeTimeMs(1796378400000000), 1796378400000); // microseconds -> ms
+  assert.equal(safeTimeMs(1796378400000000000), 1796378400000); // nanoseconds -> ms
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cross-threads-idx-reg-'));
+  try {
+    const agyAppDir = path.join(tmpRoot, 'agy_app');
+    const agyConfigDir = path.join(tmpRoot, 'agy_cfg');
+    const codexDir = path.join(tmpRoot, 'codex');
+    fs.mkdirSync(path.join(agyAppDir, 'brain', 'agy-sub-fin', '.system_generated', 'logs'), { recursive: true });
+    fs.mkdirSync(path.join(agyAppDir, 'brain', 'agy-midpage', '.system_generated', 'logs'), { recursive: true });
+    fs.mkdirSync(agyConfigDir, { recursive: true });
+    fs.mkdirSync(codexDir, { recursive: true });
+
+    // AGY subagent finish tool-call transcript
+    fs.writeFileSync(
+      path.join(agyAppDir, 'brain', 'agy-sub-fin', '.system_generated', 'logs', 'transcript_full.jsonl'),
+      [
+        JSON.stringify({ type: 'USER_INPUT', created_at: '2026-12-04T09:00:00Z', content: '<USER_REQUEST>检查模块</USER_REQUEST>' }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: '2026-12-04T09:00:10Z',
+          tool_calls: [{ name: 'finish', args: { result: '子代理最终结论：发现 2 处竞态' } }],
+        }),
+      ].join('\n'),
+      'utf8'
+    );
+
+    // Mid-page budget fixture: Turn 0 (300 chars) + Turn 1 (900 chars) + Turn 2 (50 chars)
+    fs.writeFileSync(
+      path.join(agyAppDir, 'brain', 'agy-midpage', '.system_generated', 'logs', 'transcript_full.jsonl'),
+      [
+        JSON.stringify({ type: 'USER_INPUT', created_at: '2026-12-04T08:00:00Z', content: '<USER_REQUEST>' + 'U'.repeat(300) + '</USER_REQUEST>' }),
+        JSON.stringify({ type: 'PLANNER_RESPONSE', created_at: '2026-12-04T08:00:05Z', content: 'M'.repeat(900) + 'TAIL_SENTINEL' }),
+        JSON.stringify({ type: 'PLANNER_RESPONSE', created_at: '2026-12-04T08:00:10Z', content: 'Final short reply' }),
+      ].join('\n'),
+      'utf8'
+    );
+
+    // Ad-hoc parent/child cwds must NOT merge regardless of order; also seed metadata pagination
+    initFixtureDb(path.join(agyAppDir, 'conversation_summaries.db'), [
+      `
+        CREATE TABLE conversation_summaries (
+          conversation_id text PRIMARY KEY,
+          title text NOT NULL DEFAULT "",
+          preview text NOT NULL DEFAULT "",
+          last_modified_time datetime NOT NULL,
+          workspace_uris text NOT NULL
+        );
+      `,
+      `
+        INSERT INTO conversation_summaries VALUES
+        ('agy-sub-fin', 'Sub Finish', 'p', '2026-12-04 09:00:00+00:00', '["file:///adhoc/root"]'),
+        ('agy-midpage', 'Midpage TokenMatch', 'p', '2026-12-04 08:00:00+00:00', '["file:///adhoc/root/child"]'),
+        ('agy-meta-1', 'Meta TokenMatch 1', 'p', '2026-12-04 07:00:00+00:00', '["file:///adhoc/root"]'),
+        ('agy-meta-2', 'Meta TokenMatch 2', 'p', '2026-12-04 06:00:00+00:00', '["file:///adhoc/root"]');
+      `,
+    ]);
+
+    // Codex .jsonl.zst rollout with rollback after trailing assistant-only group
+    if (typeof zlib.zstdCompressSync === 'function') {
+      const zstPath = path.join(codexDir, 'rollout-zst.jsonl.zst');
+      const zstLines = [
+        JSON.stringify({ timestamp: '2026-12-04T10:00:00Z', type: 'event_msg', payload: { type: 'user_message', message: '保留第一轮' } }),
+        JSON.stringify({ timestamp: '2026-12-04T10:00:05Z', type: 'event_msg', payload: { type: 'agent_message', message: '第一轮回答', phase: 'final_answer' } }),
+        JSON.stringify({ timestamp: '2026-12-04T10:00:06Z', type: 'event_msg', payload: { type: 'task_complete' } }),
+        JSON.stringify({ timestamp: '2026-12-04T10:01:00Z', type: 'event_msg', payload: { type: 'user_message', message: '要回滚的第二轮' } }),
+        JSON.stringify({ timestamp: '2026-12-04T10:01:05Z', type: 'event_msg', payload: { type: 'agent_message', message: '第二轮回答', phase: 'final_answer' } }),
+        JSON.stringify({ timestamp: '2026-12-04T10:01:06Z', type: 'event_msg', payload: { type: 'task_complete' } }),
+        // Trailing assistant-only group before rollback
+        JSON.stringify({ timestamp: '2026-12-04T10:01:07Z', type: 'event_msg', payload: { type: 'agent_message', message: '尾部状态通知', phase: 'final_answer' } }),
+        JSON.stringify({ timestamp: '2026-12-04T10:01:08Z', type: 'event_msg', payload: { type: 'thread_rolled_back', num_turns: 1 } }),
+      ].join('\n') + '\n';
+      fs.writeFileSync(zstPath, zlib.zstdCompressSync(Buffer.from(zstLines, 'utf8')));
+
+      initFixtureDb(path.join(codexDir, 'state_5.sqlite'), [
+        `
+          CREATE TABLE threads (
+            id TEXT PRIMARY KEY,
+            rollout_path TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            source TEXT NOT NULL,
+            cwd TEXT NOT NULL,
+            title TEXT NOT NULL,
+            archived INTEGER NOT NULL DEFAULT 0
+          );
+        `,
+        {
+          // Point DB at non-zst path so sibling .jsonl.zst resolution is verified too!
+          sql: "INSERT INTO threads VALUES ('codex-zst-1', ?, 1796370000, 1796371000, 'vscode', '/adhoc/root', 'Zstd Thread', 0)",
+          params: [path.join(codexDir, 'rollout-zst.jsonl')],
+        },
+      ]);
+    }
+
+    const opts = { agyAppDir, agyConfigDir, codexDir, homeDir: tmpRoot };
+
+    // Verify ad-hoc /adhoc/root and /adhoc/root/child stay separate projects
+    const idx = buildUnifiedIndex(opts);
+    const projPaths = idx.projects.map((p) => p.path).sort();
+    assert.ok(projPaths.includes('/adhoc/root'));
+    assert.ok(projPaths.includes('/adhoc/root/child'));
+
+    // Verify listUnifiedThreads('*', offset, limit)
+    const pageList = listUnifiedThreads({ project: '*', offset: 1, limit: 2 }, opts);
+    assert.equal(pageList.offset, 1);
+    assert.equal(pageList.threads.length, 2);
+    assert.equal(pageList.hasMore, true);
+
+    // Verify AGY subagent finish capture & prefixed ID stripping
+    const subRead = readUnifiedThread({ source: 'agy', id: 'agy:agy-sub-fin' }, opts);
+    assert.equal(subRead.turns.length, 2);
+    assert.match(subRead.turns[1].text, /子代理最终结论/);
+
+    // Verify unknown thread ID throws instead of fabricating an empty thread
+    assert.throws(() => readUnifiedThread({ source: 'agy', id: 'does-not-exist-404' }, opts), /未找到对话/);
+
+    // Verify mid-page budget stops BEFORE Turn 1 instead of silently truncating & skipping Turn 1's tail
+    const midP1 = readUnifiedThread({ source: 'agy', id: 'agy-midpage', maxChars: 900, applyBudgetToTurns: true }, opts);
+    assert.equal(midP1.turns.length, 1);
+    assert.equal(midP1.nextTurnIndex, 1);
+    const midP2 = readUnifiedThread(
+      { source: 'agy', id: 'agy-midpage', startTurnIndex: midP1.nextTurnIndex, maxChars: 1500, applyBudgetToTurns: true },
+      opts
+    );
+    assert.ok(midP2.turns.some((t) => t.text.includes('TAIL_SENTINEL')), 'Next page must include Turn 1 tail intact');
+
+    // Verify metadata-fills-limit search sets hasMoreMetadata + nextScanRequiresSkipMetadata instead of looping at 0
+    const metaFilled = searchUnifiedThreads({ query: 'TokenMatch', limit: 2 }, opts);
+    assert.equal(metaFilled.threads.length, 2);
+    assert.equal(metaFilled.coverage.hasMoreMetadata, true);
+    assert.equal(metaFilled.coverage.nextMetaOffset, 2);
+    assert.equal(metaFilled.coverage.nextScanRequiresSkipMetadata, true);
+    const metaPage2 = searchUnifiedThreads({ query: 'TokenMatch', limit: 2, metaOffset: metaFilled.coverage.nextMetaOffset }, opts);
+    assert.equal(metaPage2.threads.length, 1);
+    const bodyOnly = searchUnifiedThreads({ query: 'TokenMatch', limit: 2, skipMetadata: true }, opts);
+    assert.equal(bodyOnly.coverage.contentScanned > 0, true);
+
+    // Verify .jsonl.zst Codex rollout reading and user-group rollback
+    if (typeof zlib.zstdCompressSync === 'function') {
+      const zstThread = idx.threads.find((t) => t.id === 'codex-zst-1');
+      assert.equal(zstThread?.hasTranscript, true);
+      const zstRes = readCodexTranscript('codex-zst-1', { codexDir });
+      assert.equal(zstRes.backend, 'rollout_zst');
+      assert.deepEqual(
+        zstRes.turns.map((t) => t.text),
+        ['保留第一轮', '第一轮回答']
+      );
+    }
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

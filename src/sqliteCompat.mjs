@@ -41,8 +41,12 @@ const PY_QUERY_SCRIPT = [
   'import json, sqlite3, sys',
   'db_path, sql, params_json = sys.argv[1], sys.argv[2], sys.argv[3]',
   'params = json.loads(params_json)',
-  'uri = "file:" + db_path.replace("?", "%3F").replace("#", "%23") + "?mode=ro"',
+  'norm = db_path.replace("\\\\", "/")',
+  'if len(norm) >= 2 and norm[1] == ":" and not norm.startswith("/"):',
+  '    norm = "/" + norm',
+  'uri = "file:" + norm.replace("%", "%25").replace("?", "%3F").replace("#", "%23") + "?mode=ro"',
   'conn = sqlite3.connect(uri, uri=True, timeout=2.0)',
+  'conn.text_factory = lambda b: b.decode("utf-8", "replace")',
   'conn.row_factory = sqlite3.Row',
   'cur = conn.execute(sql, params)',
   'rows = [dict(r) for r in cur.fetchall()]',
@@ -55,7 +59,13 @@ const PY_QUERY_SCRIPT = [
  * transparently falling back to Python 3 stdlib `sqlite3` on Node 18/20 servers.
  */
 export function querySqliteReadOnly(dbPath, sql, params = []) {
-  if (!dbPath || !fs.existsSync(dbPath)) return [];
+  if (!dbPath) return [];
+  try {
+    fs.accessSync(dbPath, fs.constants.R_OK);
+  } catch (err) {
+    if (err?.code === 'ENOENT') return [];
+    throw err;
+  }
 
   if (nodeSqliteModule?.DatabaseSync) {
     let db;

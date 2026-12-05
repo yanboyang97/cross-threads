@@ -19,13 +19,13 @@ const GENERAL_KEY = '__general__';
 const INITIAL_SHOW_PER_PROJECT = 10;
 const ToggleAuxPaneResultSchema = z.object({ isError: z.boolean().optional() }).passthrough();
 
-const mcpApp = new App({ name: 'Cross Threads', version: '0.5.4' }, {}, { autoResize: false });
+const mcpApp = new App({ name: 'Cross Threads', version: '0.5.5' }, {}, { autoResize: false });
 const detailReqGuard = createLatestRequestGuard();
 const listReqGuard = createLatestRequestGuard();
 const fileReqGuard = createLatestRequestGuard();
 
 const state = {
-  version: '0.5.4',
+  version: '0.5.5',
   serverVersion: '',
   localOnly: false,
   localHostname: '',
@@ -49,8 +49,12 @@ const state = {
   allowedReadDirs: {},
   searchMeta: null,
   scanningMore: false,
+  isComposing: false,
   selectedUid: '',
+  selectedThreadArgs: null,
   detail: null,
+  detailError: '',
+  detailRenderSeq: 0,
   threadHistory: [],
   linksDrawerOpen: false,
   fileModal: {
@@ -575,18 +579,47 @@ function renderSearchMetaBanner() {
       warn.textContent = `⚠ 远端搜索失败（未纳入结果）：${failed.map((f) => `${f.hostLabel} (${f.error})`).join('；')}`;
       bar.appendChild(warn);
     }
-    if (sm.hasMoreContent && Number.isInteger(sm.nextScanOffset)) {
+    const hasMoreMetaBtn = Boolean(sm.hasMoreMetadata && Number.isInteger(sm.nextMetaOffset));
+    const hasMoreBodyBtn = Boolean(
+      sm.hasMoreContent &&
+      (Number.isInteger(sm.nextScanOffset) ||
+        (sm.nextHostScanOffsets && Object.keys(sm.nextHostScanOffsets).length > 0))
+    );
+    if (hasMoreMetaBtn || hasMoreBodyBtn) {
       const acts = document.createElement('div');
       acts.className = 'search-meta-actions';
-      const moreBtn = document.createElement('button');
-      moreBtn.type = 'button';
-      moreBtn.className = 'btn';
-      moreBtn.disabled = state.scanningMore;
-      moreBtn.textContent = state.scanningMore ? '正在扫描更早对话…' : '继续扫描更早正文';
-      moreBtn.addEventListener('click', () => {
-        fetchList({ deepSearch: true, scanOffset: sm.nextScanOffset, append: true });
-      });
-      acts.appendChild(moreBtn);
+      if (hasMoreMetaBtn) {
+        const metaBtn = document.createElement('button');
+        metaBtn.type = 'button';
+        metaBtn.className = 'btn';
+        metaBtn.disabled = state.scanningMore;
+        metaBtn.textContent = state.scanningMore ? '正在加载更多命中…' : '加载更多标题命中';
+        metaBtn.addEventListener('click', () => {
+          fetchList({
+            deepSearch: true,
+            metaOffset: sm.nextMetaOffset,
+            append: true,
+          });
+        });
+        acts.appendChild(metaBtn);
+      }
+      if (hasMoreBodyBtn) {
+        const moreBtn = document.createElement('button');
+        moreBtn.type = 'button';
+        moreBtn.className = 'btn';
+        moreBtn.disabled = state.scanningMore;
+        moreBtn.textContent = state.scanningMore ? '正在扫描更早对话…' : '继续扫描更早正文';
+        moreBtn.addEventListener('click', () => {
+          fetchList({
+            deepSearch: true,
+            scanOffset: Number.isInteger(sm.nextScanOffset) ? sm.nextScanOffset : 0,
+            hostScanOffsets: sm.nextHostScanOffsets || null,
+            skipMetadata: Boolean(sm.nextScanRequiresSkipMetadata),
+            append: true,
+          });
+        });
+        acts.appendChild(moreBtn);
+      }
       bar.appendChild(acts);
     }
   } else {
@@ -625,8 +658,9 @@ function renderTree() {
     if (rendered === 0) {
       const empty = document.createElement('div');
       empty.className = 'empty-state';
+      const hasMore = Boolean(state.searchMeta?.hasMoreContent || state.searchMeta?.hasMoreMetadata);
       empty.innerHTML = hasQuery
-        ? `<div class="empty-title">${state.searchMeta?.hasMoreContent ? '当前已扫范围内未命中' : '没有找到匹配对话'}</div><div class="empty-sub">${state.searchMeta?.deepSearch ? (state.searchMeta?.hasMoreContent ? '可点击上方「继续扫描更早正文」向历史深处搜索' : '已完成全量标题与正文扫描') : '按 Enter 可执行全正文深度搜索'}</div>`
+        ? `<div class="empty-title">${hasMore ? '当前已扫范围内未命中' : '没有找到匹配对话'}</div><div class="empty-sub">${state.searchMeta?.deepSearch ? (hasMore ? '可点击上方按钮继续加载或向历史深处搜索' : '已完成全量标题与正文扫描') : '按 Enter 可执行全正文深度搜索'}</div>`
         : '<div class="empty-title">暂无本地对话</div>';
       elTreeScroll.appendChild(empty);
     }
@@ -781,7 +815,11 @@ function renderTree() {
   if (totalRenderedSections === 0 && hasQuery) {
     const empty = document.createElement('div');
     empty.className = 'empty-state';
-    const hasWarnOrMore = Boolean(state.searchMeta?.hasMoreContent || (state.searchMeta?.failedHosts || []).length > 0);
+    const hasWarnOrMore = Boolean(
+      state.searchMeta?.hasMoreContent ||
+      state.searchMeta?.hasMoreMetadata ||
+      (state.searchMeta?.failedHosts || []).length > 0
+    );
     empty.innerHTML = `<div class="empty-title">${hasWarnOrMore ? '当前已扫范围内未命中' : '本机与远端均无匹配对话'}</div><div class="empty-sub">${state.searchMeta?.deepSearch ? (hasWarnOrMore ? '请注意上方未扫描范围或失败主机提示' : '已完成全量标题与正文扫描') : '按 Enter 可跨本机与远端执行全正文深度搜索'}</div>`;
     elTreeScroll.appendChild(empty);
   }
@@ -793,6 +831,21 @@ function renderHostsModal() {
     state.pendingHostConfirm = null;
     return;
   }
+
+  // Snapshot in-progress modal form drafts & focus so background host syncs never wipe user input
+  const prevActive = document.activeElement;
+  const draft = {
+    customTarget: elHostsDialogBody.querySelector('#customTargetInput')?.value ?? '',
+    customLabel: elHostsDialogBody.querySelector('#customLabelInput')?.value ?? '',
+    allowHost: elHostsDialogBody.querySelector('#allowHostSelect')?.value ?? '',
+    allowDir: elHostsDialogBody.querySelector('#allowDirInput')?.value ?? '',
+    focusId:
+      prevActive && elHostsDialogBody.contains(prevActive) && prevActive.id
+        ? prevActive.id
+        : '',
+    selStart: typeof prevActive?.selectionStart === 'number' ? prevActive.selectionStart : null,
+    selEnd: typeof prevActive?.selectionEnd === 'number' ? prevActive.selectionEnd : null,
+  };
 
   elHostsDialogBody.innerHTML = '';
 
@@ -852,7 +905,7 @@ function renderHostsModal() {
             label: h.label,
             enabled: isEnabled,
           });
-          if (res.structuredContent?.panel) applyPanelPayload(res.structuredContent.panel);
+          if (res.structuredContent?.panel) applyHostActionPanel(res.structuredContent.panel);
           showToast(`已切换 ${h.label} 的连接别名为 ${sel.value}`);
         } catch (err) {
           showToast('切换失败: ' + (err?.message || err));
@@ -878,7 +931,7 @@ function renderHostsModal() {
           label: h.label,
           enabled: !isEnabled,
         });
-        if (res.structuredContent?.panel) applyPanelPayload(res.structuredContent.panel);
+        if (res.structuredContent?.panel) applyHostActionPanel(res.structuredContent.panel);
         showToast(isEnabled ? `已禁用远端主机 ${h.label}` : `已启用远端主机 ${h.label}`);
       } catch (err) {
         showToast('更新状态失败: ' + (err?.message || err));
@@ -1007,7 +1060,7 @@ function renderHostsModal() {
             sshAlias: av.sshAlias,
             label: av.label,
           });
-          if (res.structuredContent?.panel) applyPanelPayload(res.structuredContent.panel);
+          if (res.structuredContent?.panel) applyHostActionPanel(res.structuredContent.panel);
           showToast(res.structuredContent?.ok ? `已接入并同步 ${av.label}` : `已接入 ${av.label}（待同步）`);
         } catch (err) {
           showToast('接入失败: ' + (err?.message || err));
@@ -1044,7 +1097,9 @@ function renderHostsModal() {
         sshAlias: target,
         label: label || target,
       });
-      if (res.structuredContent?.panel) applyPanelPayload(res.structuredContent.panel);
+      form.querySelector('#customTargetInput').value = '';
+      form.querySelector('#customLabelInput').value = '';
+      if (res.structuredContent?.panel) applyHostActionPanel(res.structuredContent.panel);
       showToast(res.structuredContent?.ok ? `已添加并同步 ${label || target}` : `已添加 ${label || target}（${res.structuredContent?.error || '待同步'}）`);
     } catch (err) {
       showToast('添加失败: ' + (err?.message || err));
@@ -1108,6 +1163,7 @@ function renderHostsModal() {
   const allowForm = document.createElement('form');
   allowForm.className = 'custom-host-form';
   const hostSel = document.createElement('select');
+  hostSel.id = 'allowHostSelect';
   hostSel.className = 'host-alias-select';
   for (const hc of hostChoices) {
     const opt = document.createElement('option');
@@ -1116,6 +1172,7 @@ function renderHostsModal() {
     hostSel.appendChild(opt);
   }
   const dirInput = document.createElement('input');
+  dirInput.id = 'allowDirInput';
   dirInput.type = 'text';
   dirInput.className = 'host-text-input';
   dirInput.placeholder = '输入目录路径，如 E:\\papers 或 /data/reports';
@@ -1146,12 +1203,33 @@ function renderHostsModal() {
   });
   sec4.appendChild(allowForm);
   elHostsDialogBody.appendChild(sec4);
+
+  // Restore any in-progress form values & focus captured before re-render
+  const restoredTarget = elHostsDialogBody.querySelector('#customTargetInput');
+  const restoredLabel = elHostsDialogBody.querySelector('#customLabelInput');
+  if (restoredTarget && draft.customTarget) restoredTarget.value = draft.customTarget;
+  if (restoredLabel && draft.customLabel) restoredLabel.value = draft.customLabel;
+  if (draft.allowHost && Array.from(hostSel.options).some((o) => o.value === draft.allowHost)) {
+    hostSel.value = draft.allowHost;
+  }
+  if (draft.allowDir) dirInput.value = draft.allowDir;
+  if (draft.focusId) {
+    const toFocus = elHostsDialogBody.querySelector(`#${draft.focusId}`);
+    if (toFocus) {
+      toFocus.focus();
+      if (draft.selStart !== null && typeof toFocus.setSelectionRange === 'function') {
+        try {
+          toFocus.setSelectionRange(draft.selStart, draft.selEnd ?? draft.selStart);
+        } catch {}
+      }
+    }
+  }
 }
 
 async function removeHostConfirmed(host) {
   try {
     const res = await callTool('app_manage_hosts', { action: 'remove', hostId: host.id, confirmed: true });
-    if (res.structuredContent?.panel) applyPanelPayload(res.structuredContent.panel);
+    if (res.structuredContent?.panel) applyHostActionPanel(res.structuredContent.panel);
     showToast(`已移除 ${host.label}`);
   } catch (err) {
     showToast('移除失败: ' + (err?.message || err));
@@ -1167,7 +1245,7 @@ async function syncSingleHost(hostId, hostLabel) {
     const res = await callTool('app_sync_host', { hostId });
     state.syncingHosts.delete(hostId);
     const sc = res.structuredContent;
-    if (sc?.panel) applyPanelPayload(sc.panel);
+    if (sc?.panel) applyHostActionPanel(sc.panel);
     if (sc?.ok) showToast(`已同步 ${hostLabel || hostId}`);
     else showToast(`${hostLabel || hostId} 同步失败: ${(sc?.error || '').slice(0, 60)}`);
   } catch (err) {
@@ -1187,7 +1265,7 @@ async function deployHost(host) {
     const res = await callTool('app_manage_hosts', { action: 'deploy', hostId: host.id, confirmed: true });
     state.deployingHosts.delete(host.id);
     const sc = res.structuredContent;
-    if (sc?.panel) applyPanelPayload(sc.panel);
+    if (sc?.panel) applyHostActionPanel(sc.panel);
     if (sc?.ok) showToast(`✓ 已部署到 ${host.label}；若远端窗口已打开，请在远端刷新 MCP 服务后生效`, 4200);
     else showToast(`部署失败: ${(sc?.error || sc?.detail?.smokeOutput || '').slice(0, 80)}`);
   } catch (err) {
@@ -1204,7 +1282,7 @@ async function uninstallHost(host) {
   try {
     const res = await callTool('app_manage_hosts', { action: 'uninstall', hostId: host.id, confirmed: true });
     state.deployingHosts.delete(host.id);
-    if (res.structuredContent?.panel) applyPanelPayload(res.structuredContent.panel);
+    if (res.structuredContent?.panel) applyHostActionPanel(res.structuredContent.panel);
     showToast(`已从 ${host.label} 卸载远端插件`);
   } catch (err) {
     state.deployingHosts.delete(host.id);
@@ -1364,7 +1442,7 @@ function setExportMenuOpen(open) {
 
 function classifyExportError(err) {
   const raw = String(err?.message || err || '未知错误');
-  if (/MCP error 7\b|PERMISSION_DENIED|Unknown tool|not found/i.test(raw)) {
+  if (/MCP error 7\b|PERMISSION_DENIED|Unknown tool|Tool\s+app_\w+\s+not found|MCP error -32601/i.test(raw)) {
     return {
       isStaleMcp: true,
       message: '当前窗口仍在运行旧版 MCP 服务进程（未加载导出工具），点击右侧「一键重载 MCP」或在左侧 Customizations → Cross Threads 关闭再打开即可生效。',
@@ -1569,9 +1647,12 @@ function formatFileSize(bytes) {
 
 function closeDetail() {
   detailReqGuard.invalidate();
+  state.detailRenderSeq += 1;
   state.loadingDetail = false;
   state.selectedUid = '';
+  state.selectedThreadArgs = null;
   state.detail = null;
+  state.detailError = '';
   state.threadHistory = [];
   state.linksDrawerOpen = false;
   state.exportMenuOpen = false;
@@ -1615,12 +1696,14 @@ function renderThreadLinksPanel() {
 
   if (files.length > 0) {
     const chips = files.map((f) => {
-      const lineText = f.startLine ? (f.endLine && f.endLine !== f.startLine ? `L${f.startLine}-${f.endLine}` : `L${f.startLine}`) : '';
+      const lineText = f.startLine
+        ? (f.endLine && f.endLine !== f.startLine ? `L${f.startLine}-${f.endLine}` : `L${f.startLine}`)
+        : (f.page ? `P.${f.page}` : '');
       const badge = lineText ? `<span class="md-line-badge">${escapeHtml(lineText)}</span>` : '';
       const targetWithAnchor = f.startLine
         ? `${f.path}#L${f.startLine}${f.endLine && f.endLine !== f.startLine ? `-L${f.endLine}` : ''}`
-        : f.path;
-      return `<button type="button" class="md-link-pill md-file-pill" data-link-kind="file" data-link-target="${escapeHtml(targetWithAnchor)}" data-link-path="${escapeHtml(f.path)}" data-link-uri="${escapeHtml(f.fileUri || '')}" data-link-line="${f.startLine || ''}" data-link-end-line="${f.endLine || ''}" title="${escapeHtml(f.path)}"><span class="md-pill-label">${escapeHtml(f.label || f.basename)}</span>${badge}</button>`;
+        : (f.page ? `${f.path}#page=${f.page}` : f.path);
+      return `<button type="button" class="md-link-pill md-file-pill" data-link-kind="file" data-link-target="${escapeHtml(targetWithAnchor)}" data-link-path="${escapeHtml(f.path)}" data-link-uri="${escapeHtml(f.fileUri || '')}" data-link-line="${f.startLine || ''}" data-link-end-line="${f.endLine || ''}" data-link-page="${f.page || ''}" title="${escapeHtml(f.path)}"><span class="md-pill-label">${escapeHtml(f.label || f.basename)}</span>${badge}</button>`;
     });
     html.push(`<div><div class="links-group-title">附带文件 / 目录 (${files.length})</div><div class="links-chip-wrap">${chips.join('')}</div></div>`);
   }
@@ -1636,7 +1719,77 @@ function renderThreadLinksPanel() {
   elThreadLinksPanel.innerHTML = html.join('');
 }
 
+function buildTurnBlockElement(turn, { isAgy, mdOptions }) {
+  const isChecked = state.checkedTurns.has(turn.index);
+  const block = document.createElement('article');
+  block.className =
+    'msg-block' +
+    (turn.phase === 'commentary' ? ' is-commentary' : '') +
+    (isChecked ? ' is-selected' : '');
+
+  const meta = document.createElement('div');
+  meta.className = 'msg-meta-line';
+
+  const selBadge = document.createElement('span');
+  selBadge.className = 'msg-select-badge';
+  selBadge.textContent = isChecked ? '✓ 已选' : '○ 点击勾选';
+  meta.appendChild(selBadge);
+
+  const roleLabel = document.createElement('span');
+  roleLabel.className = 'msg-role-label';
+  if (turn.role === 'user') {
+    roleLabel.textContent = '你';
+  } else {
+    roleLabel.innerHTML = `<span class="dot ${isAgy ? 'dot-agy' : 'dot-codex'}"></span>${isAgy ? 'Antigravity' : 'Codex'}${turn.phase === 'commentary' ? ' · 过程' : ''}`;
+  }
+  meta.appendChild(roleLabel);
+
+  if (turn.timestamp) {
+    const ts = document.createElement('span');
+    ts.textContent = formatRelativeTime(turn.timestamp);
+    ts.title = formatFullTime(turn.timestamp);
+    meta.appendChild(ts);
+  }
+
+  block.appendChild(meta);
+
+  if (turn.role === 'user') {
+    const bubble = document.createElement('div');
+    bubble.className = 'msg-user-bubble';
+    bubble.innerHTML = renderMarkdown(turn.text || '', mdOptions);
+    block.appendChild(bubble);
+  } else {
+    const body = document.createElement('div');
+    body.className = 'msg-assistant-body';
+    body.innerHTML = renderMarkdown(turn.text || '', mdOptions);
+    block.appendChild(body);
+
+    if (state.includeCommentary && Array.isArray(turn.toolsUsed) && turn.toolsUsed.length > 0) {
+      const note = document.createElement('div');
+      note.className = 'msg-tools-note';
+      note.textContent = '工具调用：' + turn.toolsUsed.map((x) => `${x.name}×${x.count}`).join(' · ');
+      block.appendChild(note);
+    }
+  }
+
+  block.addEventListener('click', (ev) => {
+    if (!state.selectMode) return;
+    if (ev.target.closest('a, button, summary')) return;
+    if (state.checkedTurns.has(turn.index)) state.checkedTurns.delete(turn.index);
+    else state.checkedTurns.add(turn.index);
+    const nowSelected = state.checkedTurns.has(turn.index);
+    block.classList.toggle('is-selected', nowSelected);
+    selBadge.textContent = nowSelected ? '✓ 已选' : '○ 点击勾选';
+    updateDetailButtons();
+  });
+
+  return block;
+}
+
 function renderDetail() {
+  state.detailRenderSeq += 1;
+  const renderSeq = state.detailRenderSeq;
+
   if (!state.selectedUid) {
     elWorkspace.classList.remove('viewing-detail');
     elDetailEmpty.style.display = 'flex';
@@ -1657,7 +1810,7 @@ function renderDetail() {
     elThreadNavBackBtn.title = `返回上一条对话：${prev.title || prev.id}`;
   }
 
-  if (state.loadingDetail || !state.detail) {
+  if (state.loadingDetail) {
     elDetailSourceTag.textContent = '';
     elDetailTitle.textContent = '正在读取对话…';
     elDetailMeta.textContent = '';
@@ -1667,6 +1820,20 @@ function renderDetail() {
     state.exportMenuOpen = false;
     renderExportResultBar();
     elChatInner.innerHTML = '<div class="empty-state"><div class="empty-sub">正在加载对话记录…</div></div>';
+    updateDetailButtons();
+    return;
+  }
+
+  if (state.detailError || !state.detail) {
+    elDetailSourceTag.textContent = '';
+    elDetailTitle.textContent = '读取失败';
+    elDetailMeta.textContent = '';
+    elLinksToggleBtn.style.display = 'none';
+    elThreadLinksPanel.classList.remove('open');
+    elExportMenu.classList.remove('open');
+    state.exportMenuOpen = false;
+    renderExportResultBar();
+    elChatInner.innerHTML = `<div class="empty-state"><div class="empty-title">读取失败</div><div class="empty-sub">${escapeHtml(state.detailError || '未知错误')}</div></div>`;
     updateDetailButtons();
     return;
   }
@@ -1706,78 +1873,70 @@ function renderDetail() {
     return;
   }
 
-  for (const turn of turns) {
-    const isChecked = state.checkedTurns.has(turn.index);
-    const block = document.createElement('article');
-    block.className =
-      'msg-block' +
-      (turn.phase === 'commentary' ? ' is-commentary' : '') +
-      (isChecked ? ' is-selected' : '');
-
-    const meta = document.createElement('div');
-    meta.className = 'msg-meta-line';
-
-    const selBadge = document.createElement('span');
-    selBadge.className = 'msg-select-badge';
-    selBadge.textContent = isChecked ? '✓ 已选' : '○ 点击勾选';
-    meta.appendChild(selBadge);
-
-    const roleLabel = document.createElement('span');
-    roleLabel.className = 'msg-role-label';
-    if (turn.role === 'user') {
-      roleLabel.textContent = '你';
-    } else {
-      roleLabel.innerHTML = `<span class="dot ${isAgy ? 'dot-agy' : 'dot-codex'}"></span>${isAgy ? 'Antigravity' : 'Codex'}${turn.phase === 'commentary' ? ' · 过程' : ''}`;
-    }
-    meta.appendChild(roleLabel);
-
-    if (turn.timestamp) {
-      const ts = document.createElement('span');
-      ts.textContent = formatRelativeTime(turn.timestamp);
-      ts.title = formatFullTime(turn.timestamp);
-      meta.appendChild(ts);
-    }
-
-    block.appendChild(meta);
-
-    if (turn.role === 'user') {
-      const bubble = document.createElement('div');
-      bubble.className = 'msg-user-bubble';
-      bubble.innerHTML = renderMarkdown(turn.text || '', mdOptions);
-      block.appendChild(bubble);
-    } else {
-      const body = document.createElement('div');
-      body.className = 'msg-assistant-body';
-      body.innerHTML = renderMarkdown(turn.text || '', mdOptions);
-      block.appendChild(body);
-
-      if (state.includeCommentary && Array.isArray(turn.toolsUsed) && turn.toolsUsed.length > 0) {
-        const note = document.createElement('div');
-        note.className = 'msg-tools-note';
-        note.textContent = '工具调用：' + turn.toolsUsed.map((x) => `${x.name}×${x.count}`).join(' · ');
-        block.appendChild(note);
-      }
-    }
-
-    block.addEventListener('click', (ev) => {
-      if (!state.selectMode) return;
-      if (ev.target.closest('a, button, summary')) return;
-      if (state.checkedTurns.has(turn.index)) state.checkedTurns.delete(turn.index);
-      else state.checkedTurns.add(turn.index);
-      const nowSelected = state.checkedTurns.has(turn.index);
-      block.classList.toggle('is-selected', nowSelected);
-      selBadge.textContent = nowSelected ? '✓ 已选' : '○ 点击勾选';
-      updateDetailButtons();
-    });
-
-    elChatInner.appendChild(block);
+  const CHUNK_SIZE = 25;
+  const firstFrag = document.createDocumentFragment();
+  const initialEnd = Math.min(turns.length, CHUNK_SIZE);
+  for (let i = 0; i < initialEnd; i++) {
+    firstFrag.appendChild(buildTurnBlockElement(turns[i], { isAgy, mdOptions }));
   }
-
+  elChatInner.appendChild(firstFrag);
   elChatScroll.scrollTop = 0;
   updateDetailButtons();
+
+  if (turns.length > CHUNK_SIZE) {
+    let cursor = CHUNK_SIZE;
+    const appendChunk = () => {
+      if (state.detailRenderSeq !== renderSeq) return;
+      const frag = document.createDocumentFragment();
+      const end = Math.min(turns.length, cursor + CHUNK_SIZE);
+      for (let i = cursor; i < end; i++) {
+        frag.appendChild(buildTurnBlockElement(turns[i], { isAgy, mdOptions }));
+      }
+      elChatInner.appendChild(frag);
+      cursor = end;
+      if (cursor < turns.length) {
+        requestAnimationFrame(appendChunk);
+      }
+    };
+    requestAnimationFrame(appendChunk);
+  }
 }
 
-function applyPanelPayload(payload) {
+function applyHostActionPanel(payload) {
+  if (!payload) return;
+  if (typeof payload.version === 'string') state.serverVersion = payload.version;
+  if (typeof payload.localOnly === 'boolean') state.localOnly = payload.localOnly;
+  if (typeof payload.localHostname === 'string') state.localHostname = payload.localHostname;
+  if (Array.isArray(payload.managedHosts)) state.managedHosts = payload.managedHosts;
+  if (Array.isArray(payload.availableHosts)) state.availableHosts = payload.availableHosts;
+  if (typeof payload.exportDir === 'string') state.exportDir = payload.exportDir;
+  if (typeof payload.defaultExportDir === 'string') state.defaultExportDir = payload.defaultExportDir;
+  if (payload.allowedReadDirs && typeof payload.allowedReadDirs === 'object') {
+    state.allowedReadDirs = payload.allowedReadDirs;
+  }
+
+  const hasActiveQuery = Boolean(state.query.trim());
+  if (!hasActiveQuery) {
+    if (payload.local) state.local = payload.local;
+    if (Array.isArray(payload.remoteGroups)) state.remoteGroups = payload.remoteGroups;
+  } else if (Array.isArray(payload.remoteGroups)) {
+    // Preserve active search hits while updating host status/metadata & reflecting added/removed/disabled hosts
+    const prevByHost = new Map((state.remoteGroups || []).map((g) => [g.host.id, g]));
+    state.remoteGroups = payload.remoteGroups.map((rg) => {
+      const prev = prevByHost.get(rg.host.id);
+      return prev
+        ? { ...rg, threads: prev.threads || [] }
+        : { ...rg, threads: [] };
+    });
+  }
+
+  syncExportDirControls({ syncInput: true });
+  renderTopHeader();
+  renderTree();
+  renderHostsModal();
+}
+
+function applyPanelPayload(payload, { syncSearchInput = false } = {}) {
   if (!payload) return;
   if (typeof payload.version === 'string') state.serverVersion = payload.version;
   if (typeof payload.localOnly === 'boolean') state.localOnly = payload.localOnly;
@@ -1791,7 +1950,12 @@ function applyPanelPayload(payload) {
   if (Array.isArray(payload.availableHosts)) state.availableHosts = payload.availableHosts;
   if (typeof payload.focusProjectKey === 'string') state.focusProjectKey = payload.focusProjectKey;
   if (payload.source) state.source = payload.source;
-  if (typeof payload.query === 'string') {
+  if (
+    syncSearchInput &&
+    typeof payload.query === 'string' &&
+    document.activeElement !== elSearchInput &&
+    !state.isComposing
+  ) {
     state.query = payload.query;
     elSearchInput.value = payload.query;
     elSearchClear.classList.toggle('show', Boolean(payload.query));
@@ -1834,7 +1998,15 @@ function mergeUniqueThreads(prev = [], next = []) {
   return out;
 }
 
-async function fetchList({ deepSearch = false, persist = false, scanOffset = 0, append = false } = {}) {
+async function fetchList({
+  deepSearch = false,
+  persist = false,
+  scanOffset = 0,
+  hostScanOffsets = null,
+  metaOffset = 0,
+  skipMetadata = false,
+  append = false,
+} = {}) {
   const reqToken = listReqGuard.next();
   state.loadingList = true;
   if (append) {
@@ -1843,13 +2015,17 @@ async function fetchList({ deepSearch = false, persist = false, scanOffset = 0, 
   }
   if (persist) persistPrefs();
   try {
-    const res = await callTool('app_list_threads', {
-      source: state.source,
+    const callArgs = {
+      ...(state.prefsLoaded ? { source: state.source } : {}),
       query: state.query.trim() || undefined,
       deepSearch,
       limit: 200,
       ...(scanOffset > 0 ? { scanOffset } : {}),
-    });
+      ...(hostScanOffsets && Object.keys(hostScanOffsets).length > 0 ? { hostScanOffsets } : {}),
+      ...(metaOffset > 0 ? { metaOffset } : {}),
+      ...(skipMetadata ? { skipMetadata: true } : {}),
+    };
+    const res = await callTool('app_list_threads', callArgs);
     if (!listReqGuard.isCurrent(reqToken)) return;
     state.loadingList = false;
     state.scanningMore = false;
@@ -2222,8 +2398,8 @@ function renderFileModal() {
   }
 
   if (d.kind === 'pdf') {
-    const curPage = d.page || 1;
-    const totalPages = d.totalPages || null;
+    const curPage = Math.max(1, Number(d.page) | 0);
+    const totalPages = Number.isInteger(Number(d.totalPages)) && Number(d.totalPages) > 0 ? Number(d.totalPages) : null;
     const pager = document.createElement('div');
     pager.className = 'file-pager';
     pager.style.paddingTop = '0';
@@ -2306,9 +2482,9 @@ function renderFileModal() {
   } else {
     // Line-numbered text / code view
     const lines = String(d.content || '').split('\n');
-    const startLn = d.startLine || 1;
-    const hlStart = d.highlightStartLine || 0;
-    const hlEnd = d.highlightEndLine || hlStart;
+    const startLn = Math.max(1, Number(d.startLine) | 0);
+    const hlStart = Math.max(0, Number(d.highlightStartLine) | 0);
+    const hlEnd = Math.max(0, Number(d.highlightEndLine) | 0) || hlStart;
     const rowsHtml = lines.map((lineText, idx) => {
       const ln = startLn + idx;
       const isHl = hlStart > 0 && ln >= hlStart && ln <= hlEnd;
@@ -2392,8 +2568,10 @@ async function handleRichLinkClick(ev, { baseDir = '' } = {}) {
     ev.preventDefault();
     ev.stopPropagation();
     const target = fileBtn.dataset.linkTarget || fileBtn.dataset.linkPath || '';
+    const page = Math.max(0, Number(fileBtn.dataset.linkPage) | 0);
     await openLinkedFile({
       target,
+      ...(page > 0 ? { page } : {}),
       baseDir: baseDir || state.detail?.thread?.threadCwd || state.detail?.thread?.projectPath || '',
     });
     return;
@@ -2473,7 +2651,21 @@ elHostsOverlay.addEventListener('click', (ev) => {
 });
 
 let searchTimer = null;
-elSearchInput.addEventListener('input', () => {
+elSearchInput.addEventListener('compositionstart', () => {
+  state.isComposing = true;
+  clearTimeout(searchTimer);
+});
+
+elSearchInput.addEventListener('compositionend', () => {
+  state.isComposing = false;
+  state.query = elSearchInput.value;
+  elSearchClear.classList.toggle('show', Boolean(state.query));
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => fetchList({ deepSearch: false }), 220);
+});
+
+elSearchInput.addEventListener('input', (ev) => {
+  if (ev.isComposing || state.isComposing) return;
   state.query = elSearchInput.value;
   elSearchClear.classList.toggle('show', Boolean(state.query));
   clearTimeout(searchTimer);
@@ -2481,6 +2673,7 @@ elSearchInput.addEventListener('input', () => {
 });
 
 elSearchInput.addEventListener('keydown', (ev) => {
+  if (ev.isComposing || state.isComposing || ev.keyCode === 229) return;
   if (ev.key === 'Enter') {
     clearTimeout(searchTimer);
     state.query = elSearchInput.value;
@@ -2502,7 +2695,8 @@ elReloadMcpBtn.addEventListener('click', () => triggerMcpReload());
 elStaleReloadBtn.addEventListener('click', () => triggerMcpReload());
 
 elRefreshBtn.addEventListener('click', async () => {
-  await fetchList({ deepSearch: false });
+  const keepDeep = Boolean(state.query.trim() && state.searchMeta?.deepSearch);
+  await fetchList({ deepSearch: keepDeep });
   if (!state.localOnly) {
     for (const rg of state.remoteGroups) {
       syncSingleHost(rg.host.id, rg.host.label);
@@ -2523,7 +2717,8 @@ elSelectModeBtn.addEventListener('click', () => {
 elCommentaryToggle.addEventListener('change', () => {
   state.includeCommentary = elCommentaryToggle.checked;
   persistPrefs();
-  if (state.detail?.thread) openThread(state.detail.thread, { preserveHistory: true });
+  const targetThread = state.detail?.thread || (state.loadingDetail ? state.selectedThreadArgs : null);
+  if (targetThread) openThread(targetThread, { preserveHistory: true });
 });
 
 elAttachBtn.addEventListener('click', async () => {
@@ -2549,13 +2744,21 @@ elAttachBtn.addEventListener('click', async () => {
 elSendRefBtn.addEventListener('click', async () => {
   if (!state.detail) return;
   const t = state.detail.thread;
-  const { text } = buildSelectedCitation(state.detail, state.checkedTurns);
+  const { text, turnsLabel } = buildSelectedCitation(state.detail, state.checkedTurns);
   const srcLabel = t.source === 'agy' ? 'AGY' : 'Codex';
 
   try {
     if (state.capabilities.message) {
       if (state.capabilities.updateModelContext) {
-        await mcpApp.updateModelContext({ content: [{ type: 'text', text }] });
+        // Preserve previously mounted tray items instead of overwriting the host model context
+        const idx = state.attached.findIndex((x) => x.uid === t.uid);
+        const item = { uid: t.uid, source: t.source, id: t.id, title: t.title, turnsLabel, citationText: text };
+        if (idx >= 0) state.attached[idx] = item;
+        else state.attached.push(item);
+        await syncModelContext();
+        renderTray();
+        renderTree();
+        updateDetailButtons();
       }
       const promptText = state.capabilities.updateModelContext
         ? `请参考我挂载的 ${srcLabel} 历史对话「${t.title}」(${t.uid || `${t.source}:${t.id}`})，简要对齐核心结论并等待我下一步指令。`
@@ -2674,7 +2877,7 @@ async function boot() {
     listReqGuard.invalidate();
     state.loadingList = false;
     if (result?.structuredContent) {
-      applyPanelPayload(result.structuredContent);
+      applyPanelPayload(result.structuredContent, { syncSearchInput: true });
     } else {
       fetchList({ deepSearch: false });
     }

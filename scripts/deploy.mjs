@@ -332,6 +332,37 @@ export function removeTomlTableBlock(rawContent, targetSegments, { includeSubtab
   return { changed: true, content: updated, removedTables: matchedIndices.length };
 }
 
+function detectConflictingTomlKeyDef(before, targetSegments) {
+  if (!Array.isArray(targetSegments) || targetSegments.length < 2) return;
+  const tableByLine = new Map();
+  for (let i = 0; i < before.tables.length; i++) {
+    const start = before.tables[i].lineIndex;
+    const end = computeTableSpanEnd(before.lines, before.tables, i);
+    for (let ln = start + 1; ln < end; ln++) {
+      tableByLine.set(ln, before.tables[i].segments);
+    }
+  }
+  const dottedFull = targetSegments.join('.');
+  const parentSegs = targetSegments.slice(0, -1);
+  const leaf = targetSegments[targetSegments.length - 1];
+
+  const sameSegs = (a, b) => a.length === b.length && a.every((v, idx) => v === b[idx]);
+  for (let ln = 0; ln < before.lines.length; ln++) {
+    const stripped = before.lines[ln].trim();
+    if (!stripped || stripped.startsWith('#') || stripped.startsWith('[')) continue;
+    const eqIdx = stripped.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const lhs = stripped.slice(0, eqIdx).trim().replace(/[\s"']/g, '');
+    const curTable = tableByLine.get(ln) || [];
+    if (sameSegs(curTable, parentSegs) && (lhs === leaf || lhs.startsWith(`${leaf}.`))) {
+      throw new Error(`TOML already defines ${dottedFull} via inline table or dotted key; aborting to avoid duplicate keys`);
+    }
+    if (curTable.length === 0 && (lhs === dottedFull || lhs.startsWith(`${dottedFull}.`))) {
+      throw new Error(`TOML already defines ${dottedFull} via top-level dotted key; aborting to avoid duplicate keys`);
+    }
+  }
+}
+
 export function upsertTomlTableBlock(rawContent, targetSegments, blockText) {
   const before = scanTomlStructure(rawContent);
   const blockLines = String(blockText || '').trim().split(/\r?\n/);
@@ -347,6 +378,7 @@ export function upsertTomlTableBlock(rawContent, targetSegments, blockText) {
 
   let nextLines;
   if (exactIndices.length === 0) {
+    detectConflictingTomlKeyDef(before, targetSegments);
     const base = [...before.lines];
     while (base.length > 0 && base[base.length - 1].trim() === '') base.pop();
     nextLines = base.length > 0 ? [...base, '', ...blockLines] : [...blockLines];
@@ -392,22 +424,41 @@ export function upsertTomlTableBlock(rawContent, targetSegments, blockText) {
   return { changed: updated !== rawContent, content: updated };
 }
 
+function readUtf8Strict(filePath) {
+  const buf = fs.readFileSync(filePath);
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  try {
+    return decoder.decode(buf);
+  } catch {
+    throw new Error(`Refusing to rewrite non-UTF-8 config file: ${filePath}`);
+  }
+}
+
 export function atomicWriteTextFile(filePath, content) {
-  const dir = path.dirname(filePath);
+  // Preserve symlinked dotfiles (e.g. stow/chezmoi) by resolving symlink target before atomic replace
+  let targetPath = filePath;
+  try {
+    if (fs.lstatSync(filePath).isSymbolicLink()) {
+      targetPath = fs.realpathSync(filePath);
+    }
+  } catch {
+    // target does not exist yet
+  }
+  const dir = path.dirname(targetPath);
   fs.mkdirSync(dir, { recursive: true });
   let mode;
   try {
-    mode = fs.statSync(filePath).mode & 0o777;
+    mode = fs.statSync(targetPath).mode & 0o777;
   } catch {
     mode = undefined;
   }
   const tmpPath = path.join(
     dir,
-    `.${path.basename(filePath)}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`
+    `.${path.basename(targetPath)}.tmp.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}`
   );
   try {
     fs.writeFileSync(tmpPath, content, { encoding: 'utf8', ...(mode !== undefined ? { mode } : {}) });
-    fs.renameSync(tmpPath, filePath);
+    fs.renameSync(tmpPath, targetPath);
   } catch (err) {
     try {
       if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
@@ -535,39 +586,54 @@ export function deployCodexConfig(options = {}) {
   );
   console.log('[OK] Installed Codex skill to:', path.join(codexSkillDir, 'SKILL.md'));
 
-  // 3. Register [mcp_servers.cross_threads] in ~/.codex/config.toml (idempotent)
+  // 3. Register / update [mcp_servers.cross_threads] in ~/.codex/config.toml (idempotent upsert)
   if (!fs.existsSync(codexConfigPath)) {
     console.log('[SKIP] Codex config.toml not found:', codexConfigPath);
     return;
   }
 
-  const existing = fs.readFileSync(codexConfigPath, 'utf8');
-  if (hasTomlTable(existing, ['mcp_servers', 'cross_threads'])) {
-    console.log('[OK] [mcp_servers.cross_threads] already configured in:', codexConfigPath);
+  const existing = readUtf8Strict(codexConfigPath);
+  const hadExisting = hasTomlTable(existing, ['mcp_servers', 'cross_threads']);
+
+  const nodeExe = process.execPath;
+  const argsList = options.noAppTools ? [serverScript, '--no-app-tools'] : [serverScript];
+  const block = [
+    '[mcp_servers.cross_threads]',
+    `command = ${JSON.stringify(nodeExe)}`,
+    `args = [${argsList.map((a) => JSON.stringify(a)).join(', ')}]`,
+    'startup_timeout_sec = 30',
+  ].join('\n');
+
+  const { changed, content: nextConfig } = upsertTomlTableBlock(existing, ['mcp_servers', 'cross_threads'], block);
+  if (!changed) {
+    console.log('[OK] [mcp_servers.cross_threads] already up to date in:', codexConfigPath);
     return;
   }
 
   const backupPath = `${codexConfigPath}.bak.cross-threads`;
-  if (!fs.existsSync(backupPath)) {
-    atomicWriteTextFile(backupPath, existing);
-    console.log('[OK] Backed up Codex config to:', backupPath);
-  }
+  atomicWriteTextFile(backupPath, existing);
+  console.log('[OK] Backed up Codex config to:', backupPath);
 
-  const nodeExe = process.execPath;
-  const block = [
-    '[mcp_servers.cross_threads]',
-    `command = ${JSON.stringify(nodeExe)}`,
-    `args = [${JSON.stringify(serverScript)}]`,
-    'startup_timeout_sec = 30',
-  ].join('\n');
-
-  const { content: nextConfig } = upsertTomlTableBlock(existing, ['mcp_servers', 'cross_threads'], block);
   atomicWriteTextFile(codexConfigPath, nextConfig);
-  console.log('[OK] Appended [mcp_servers.cross_threads] to:', codexConfigPath);
+  console.log(
+    hadExisting ? '[OK] Updated [mcp_servers.cross_threads] in:' : '[OK] Appended [mcp_servers.cross_threads] to:',
+    codexConfigPath
+  );
 }
 
 export function uninstallLocal(options = {}) {
   const { targetPluginDir, codexConfigPath, codexSkillDir } = resolveDeployPaths(options);
+  // Update config.toml FIRST so if TOML parsing aborts we do not leave Codex pointing at a deleted server.mjs
+  if (fs.existsSync(codexConfigPath)) {
+    const existing = readUtf8Strict(codexConfigPath);
+    const res = removeTomlTableBlock(existing, ['mcp_servers', 'cross_threads'], { includeSubtables: true });
+    if (res.changed) {
+      const backupPath = `${codexConfigPath}.bak.cross-threads`;
+      atomicWriteTextFile(backupPath, existing);
+      atomicWriteTextFile(codexConfigPath, res.content);
+      console.log('[OK] Removed [mcp_servers.cross_threads] from:', codexConfigPath);
+    }
+  }
   if (fs.existsSync(targetPluginDir)) {
     fs.rmSync(targetPluginDir, { recursive: true, force: true });
     console.log('[OK] Removed Antigravity plugin:', targetPluginDir);
@@ -575,14 +641,6 @@ export function uninstallLocal(options = {}) {
   if (fs.existsSync(codexSkillDir)) {
     fs.rmSync(codexSkillDir, { recursive: true, force: true });
     console.log('[OK] Removed Codex skill:', codexSkillDir);
-  }
-  if (fs.existsSync(codexConfigPath)) {
-    const existing = fs.readFileSync(codexConfigPath, 'utf8');
-    const res = removeTomlTableBlock(existing, ['mcp_servers', 'cross_threads'], { includeSubtables: true });
-    if (res.changed) {
-      atomicWriteTextFile(codexConfigPath, res.content);
-      console.log('[OK] Removed [mcp_servers.cross_threads] from:', codexConfigPath);
-    }
   }
 }
 
@@ -593,9 +651,11 @@ export function runDeploy(mode = '--all', options = {}) {
     deployCodexConfig(options);
   } else if (mode === '--uninstall') {
     uninstallLocal(options);
-  } else {
+  } else if (mode === '--all') {
     deployAgyPlugin(options);
     deployCodexConfig({ ...options, verify: false });
+  } else {
+    throw new Error(`Unknown deploy mode: ${mode}. Expected one of: --all, --agy-only, --codex-only, --uninstall`);
   }
 }
 

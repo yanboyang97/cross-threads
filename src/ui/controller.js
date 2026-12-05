@@ -86,10 +86,17 @@ export async function runGuardedThreadOpen({
       : `${thread.source || 'agy'}:${thread.id}`);
 
   state.selectedUid = uid;
+  state.selectedThreadArgs = {
+    hostId,
+    source: thread.source || undefined,
+    id: thread.id,
+    uid,
+  };
   state.checkedTurns.clear();
   state.selectMode = false;
   state.linksDrawerOpen = false;
   state.loadingDetail = true;
+  state.detailError = '';
   state.detail = null;
   onStateChange?.();
 
@@ -104,6 +111,7 @@ export async function runGuardedThreadOpen({
     });
     if (!guard.isCurrent(reqToken)) return { applied: false, stale: true };
     state.loadingDetail = false;
+    state.detailError = '';
     state.detail = res?.structuredContent ?? res;
     if (state.detail?.thread?.uid) {
       state.selectedUid = state.detail.thread.uid;
@@ -113,6 +121,8 @@ export async function runGuardedThreadOpen({
   } catch (err) {
     if (!guard.isCurrent(reqToken)) return { applied: false, stale: true };
     state.loadingDetail = false;
+    state.detailError = String(err?.message || err || '未知错误');
+    onStateChange?.();
     onError?.(err);
     return { applied: false, stale: false, error: err };
   }

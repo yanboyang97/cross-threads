@@ -179,13 +179,172 @@ export function resolveRelativeLinkPath(relPath, baseDir) {
 }
 
 /**
- * Strip optional `#L25-L48`, `#L25`, `:25-48`, `:25:10`, or `:25` line anchors from a file target.
+ * Linear-time, ReDoS-proof scanner for Markdown links `[label](<target>)` and `[label](target "optional title")`.
+ * Supports balanced nested parentheses in URLs/paths and avoids catastrophic regex backtracking on
+ * unclosed links, link titles, or paths containing unescaped spaces.
+ */
+export function replaceMarkdownLinks(input, replacer) {
+  const text = String(input ?? '');
+  const len = text.length;
+  if (!len || !text.includes('](')) return text;
+
+  const MAX_TARGET_LEN = 2048;
+  let out = '';
+  let lastEmit = 0;
+  let i = 0;
+
+  while (i < len) {
+    const openBr = text.indexOf('[', i);
+    if (openBr < 0) break;
+
+    // Scan for matching `]` on the same line (non-empty label, ignoring nested `[` by restarting at inner `[`)
+    let j = openBr + 1;
+    let closeBr = -1;
+    while (j < len) {
+      const ch = text[j];
+      if (ch === '\n' || ch === '[') break;
+      if (ch === '\\' && j + 1 < len && text[j + 1] !== '\n') {
+        j += 2;
+        continue;
+      }
+      if (ch === ']') {
+        closeBr = j;
+        break;
+      }
+      j++;
+    }
+
+    if (closeBr <= openBr + 1 || closeBr + 1 >= len || text[closeBr + 1] !== '(') {
+      i = openBr + 1;
+      continue;
+    }
+
+    const label = text.slice(openBr + 1, closeBr);
+    const targetStart = closeBr + 2;
+    let endParen = -1;
+    let angleTarget = '';
+    let plainTarget = '';
+
+    if (targetStart < len && text[targetStart] === '<') {
+      // Angle-bracketed target: `(<path with spaces>)` or `(<path> "title")`
+      let k = targetStart + 1;
+      const limit = Math.min(len, targetStart + MAX_TARGET_LEN);
+      let closeAngle = -1;
+      while (k < limit) {
+        const ch = text[k];
+        if (ch === '\n' || ch === '<') break;
+        if (ch === '>') {
+          closeAngle = k;
+          break;
+        }
+        k++;
+      }
+      if (closeAngle > targetStart + 1) {
+        let after = closeAngle + 1;
+        while (after < len && (text[after] === ' ' || text[after] === '\t')) after++;
+        if (after < len && text[after] === ')') {
+          angleTarget = text.slice(targetStart + 1, closeAngle);
+          endParen = after;
+        } else if (after < len && (text[after] === '"' || text[after] === "'")) {
+          const quote = text[after];
+          let tIdx = after + 1;
+          const tLimit = Math.min(len, after + 512);
+          while (tIdx < tLimit && text[tIdx] !== '\n') {
+            if (text[tIdx] === '\\' && tIdx + 1 < tLimit) { tIdx += 2; continue; }
+            if (text[tIdx] === quote) { tIdx++; break; }
+            tIdx++;
+          }
+          if (tIdx > after + 1 && text[tIdx - 1] === quote) {
+            while (tIdx < len && (text[tIdx] === ' ' || text[tIdx] === '\t')) tIdx++;
+            if (tIdx < len && text[tIdx] === ')') {
+              angleTarget = text.slice(targetStart + 1, closeAngle);
+              endParen = tIdx;
+            }
+          }
+        }
+      }
+    } else {
+      // Plain target with balanced nested parentheses and optional CommonMark title (`"..."` / `'...'`)
+      let k = targetStart;
+      const limit = Math.min(len, targetStart + MAX_TARGET_LEN);
+      let parenDepth = 0;
+      let targetEnd = -1;
+      while (k < limit) {
+        const ch = text[k];
+        if (ch === '\n' || ch === '<' || ch === '>') break;
+        if (ch === ' ' || ch === '\t') {
+          if (parenDepth === 0 && k > targetStart) {
+            targetEnd = k;
+          }
+          break;
+        }
+        if (ch === '(') {
+          parenDepth++;
+          if (parenDepth > 16) break;
+        } else if (ch === ')') {
+          if (parenDepth === 0) {
+            if (k > targetStart) {
+              plainTarget = text.slice(targetStart, k);
+              endParen = k;
+            }
+            break;
+          }
+          parenDepth--;
+        }
+        k++;
+      }
+
+      // If stopped at space with balanced parens, allow optional quoted title before `)`
+      if (endParen < 0 && targetEnd > targetStart) {
+        let after = targetEnd;
+        while (after < len && (text[after] === ' ' || text[after] === '\t')) after++;
+        if (after < len && text[after] === ')') {
+          plainTarget = text.slice(targetStart, targetEnd);
+          endParen = after;
+        } else if (after < len && (text[after] === '"' || text[after] === "'")) {
+          const quote = text[after];
+          let tIdx = after + 1;
+          const tLimit = Math.min(len, after + 512);
+          while (tIdx < tLimit && text[tIdx] !== '\n') {
+            if (text[tIdx] === '\\' && tIdx + 1 < tLimit) { tIdx += 2; continue; }
+            if (text[tIdx] === quote) { tIdx++; break; }
+            tIdx++;
+          }
+          if (tIdx > after + 1 && text[tIdx - 1] === quote) {
+            while (tIdx < len && (text[tIdx] === ' ' || text[tIdx] === '\t')) tIdx++;
+            if (tIdx < len && text[tIdx] === ')') {
+              plainTarget = text.slice(targetStart, targetEnd);
+              endParen = tIdx;
+            }
+          }
+        }
+      }
+    }
+
+    if (endParen >= 0) {
+      const fullMatch = text.slice(openBr, endParen + 1);
+      const replaced = replacer(fullMatch, label, angleTarget, plainTarget);
+      out += text.slice(lastEmit, openBr) + replaced;
+      lastEmit = endParen + 1;
+      i = endParen + 1;
+    } else {
+      i = openBr + 1;
+    }
+  }
+
+  if (lastEmit === 0) return text;
+  return out + text.slice(lastEmit);
+}
+
+/**
+ * Strip optional `#L25-L48`, `#L25`, `#page=3`, `#heading`, `:25-48`, `:25:10`, or `:25` anchors from a file target.
  */
 export function splitPathAndLineAnchor(raw) {
   let s = String(raw || '').trim();
   let startLine = null;
   let endLine = null;
   let column = null;
+  let page = null;
 
   // 1. `#L25-L48` or `#L25-48` or `#L25`
   const hashMatch = s.match(/#L(\d+)(?:-L?(\d+))?$/i);
@@ -193,12 +352,25 @@ export function splitPathAndLineAnchor(raw) {
     startLine = Number(hashMatch[1]);
     endLine = hashMatch[2] ? Number(hashMatch[2]) : startLine;
     s = s.slice(0, hashMatch.index);
-    return { target: s, startLine, endLine, column };
+    return { target: s, startLine, endLine, column, page };
   }
 
-  // Strip non-line hash fragment on file:// URIs if present
+  // 1b. `#page=N` PDF anchor
+  const pageMatch = s.match(/#page=(\d+)(?:&[^#]*)?$/i);
+  if (pageMatch) {
+    page = Number(pageMatch[1]);
+    s = s.slice(0, pageMatch.index);
+    return { target: s, startLine, endLine, column, page };
+  }
+
+  // 1c. Strip non-line hash fragment on file:// URIs or after a file extension (e.g. `docs/guide.md#setup`)
   if (/^file:\/\//i.test(s)) {
     s = s.replace(/#[^#]*$/, '');
+  } else {
+    const extHashMatch = s.match(/(\.[A-Za-z0-9]{1,10})#[^#\\/]+$/);
+    if (extHashMatch) {
+      s = s.slice(0, extHashMatch.index + extHashMatch[1].length);
+    }
   }
 
   // 2. `:25:10`, `:25-48`, or `:25` at end (avoiding Windows drive letter like `C:`)
@@ -214,7 +386,7 @@ export function splitPathAndLineAnchor(raw) {
     s = s.slice(0, colonMatch.index);
   }
 
-  return { target: s, startLine, endLine, column };
+  return { target: s, startLine, endLine, column, page };
 }
 
 /**
@@ -285,8 +457,8 @@ export function classifyLinkTarget(rawTarget, context = {}) {
     return null;
   }
 
-  // 5. File targets: file:///, Windows absolute, POSIX absolute, or relative file paths
-  const { target: withoutLine, startLine, endLine, column } = splitPathAndLineAnchor(trimmed);
+  // 5. File targets: file:///, Windows absolute, POSIX absolute, tilde home path, or relative file paths
+  const { target: withoutLine, startLine, endLine, column, page } = splitPathAndLineAnchor(trimmed);
   if (!withoutLine) return null;
 
   let resolvedPath = '';
@@ -294,6 +466,8 @@ export function classifyLinkTarget(rawTarget, context = {}) {
 
   if (/^file:\/\//i.test(withoutLine)) {
     resolvedPath = decodeFileUriToPath(withoutLine);
+  } else if (withoutLine === '~' || withoutLine.startsWith('~/') || withoutLine.startsWith('~\\')) {
+    resolvedPath = withoutLine.replace(/\\/g, '/');
   } else if (isWindowsPathString(withoutLine) || isPosixAbsPath(withoutLine)) {
     resolvedPath = normalizeLinkFsPath(withoutLine);
   } else if (
@@ -312,15 +486,17 @@ export function classifyLinkTarget(rawTarget, context = {}) {
 
   if (!resolvedPath) return null;
 
+  const isTildePath = resolvedPath === '~' || resolvedPath.startsWith('~/');
   return {
     kind: 'file',
     path: resolvedPath,
-    fileUri: isRelative && !isWindowsPathString(resolvedPath) && !isPosixAbsPath(resolvedPath)
+    fileUri: (isRelative || isTildePath) && !isWindowsPathString(resolvedPath) && !isPosixAbsPath(resolvedPath)
       ? ''
       : localPathToFileUri(resolvedPath),
     startLine,
     endLine,
     column,
+    page,
     isRelative,
     ext: getPathExtension(resolvedPath),
     basename: getPathBasename(resolvedPath),
@@ -470,9 +646,9 @@ export function extractThreadLinks(turns, threadMeta = {}) {
       }
     }
 
-    // 3. Markdown links (angle-bracketed first, then regular balanced-paren)
-    const strippedForBareUrls = cleaned.replace(
-      /\[([^\]\n]+)\]\((?:<([^>\n]+)>|((?:[^\s()<>]+|\([^\s()<>]*\))+))\)/g,
+    // 3. Markdown links (linear-time scanner: angle-bracketed, balanced-paren, optional title)
+    const strippedForBareUrls = replaceMarkdownLinks(
+      cleaned,
       (_, label, angleTarget, plainTarget) => {
         const rawTarget = angleTarget || plainTarget || '';
         const info = classifyLinkTarget(rawTarget, context);

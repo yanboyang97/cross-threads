@@ -115,3 +115,53 @@ test('markdown renderer handles unclosed math blocks and degenerate block prefix
   assert.match(unclosedThenHeading, /<p class="md-p">\$\$ unclosed<\/p>/);
   assert.match(unclosedThenHeading, /<h3 class="md-h md-h3">Real Heading<\/h3>/);
 });
+
+test('markdown renderer resists link ReDoS, code-in-link SLOT leaks, attribute breakout, NUL injection, and deep quotes', () => {
+  // 1. Unbracketed link with spaces / title must complete in linear time (zero ReDoS)
+  const t0 = Date.now();
+  const spaced = renderMarkdown('See [report](E:/proj/abcdefghijklmnopqrstuvwxyz/Final Report.pdf) and [site](https://example.com/abcdefghijklmnopqrstuvwxyz/path "Title") ok');
+  const elapsedMs = Date.now() - t0;
+  assert.ok(elapsedMs < 200, `Link rendering took too long (${elapsedMs}ms)`);
+  assert.match(spaced, /Final Report\.pdf/);
+  assert.match(spaced, /href="https:\/\/example\.com\/abcdefghijklmnopqrstuvwxyz\/path"/);
+
+  // 2. Inline code inside markdown link label must not leak SLOT tokens or break HTML attributes
+  const codeLink = renderMarkdown('[`app.js`](/home/u/proj/app.js:12)');
+  assert.match(codeLink, /<code class="md-code">app\.js<\/code>/);
+  assert.ok(!codeLink.includes('SLOT'), `SLOT placeholder leaked into rendered link: ${codeLink}`);
+
+  const xssTitleLink = renderMarkdown('[a `" onmouseover="alert(1)`](https://example.com/safe)');
+  assert.ok(!xssTitleLink.includes('" onmouseover="'), `Attribute breakout detected: ${xssTitleLink}`);
+  assert.ok(!xssTitleLink.includes('SLOT'));
+
+  // 3. Raw NUL + SLOT token in user text must NOT expand an earlier inline code slot
+  const nulInjection = renderMarkdown('`SECRET_CODE` and \u0000SLOT0\u0000');
+  assert.equal((nulInjection.match(/SECRET_CODE/g) || []).length, 1);
+
+  // 4. staticExport=true must emit non-interactive <span> on mentioned-file headers too
+  const staticHeader = renderMarkdown('## SPEC.md: /home/alice/proj/SPEC.md', { staticExport: true });
+  assert.ok(!staticHeader.includes('<button'), `staticExport must not emit <button>: ${staticHeader}`);
+  assert.match(staticHeader, /<span class="md-link-pill md-file-pill"/);
+
+  // 5. Deeply nested blockquotes must not stack-overflow
+  const deepQuote = renderMarkdown('>'.repeat(5000) + ' safe text');
+  assert.match(deepQuote, /safe text/);
+});
+
+test('transcript cleaners preserve multi-USER_REQUEST blocks and generic prose XML tags', () => {
+  const multiReq = cleanAgyUserPrompt(
+    '<USER_REQUEST>第一段需求</USER_REQUEST>\n<ADDITIONAL_METADATA>skip</ADDITIONAL_METADATA>\n<USER_REQUEST>第二段补充</USER_REQUEST>'
+  );
+  assert.match(multiReq, /第一段需求/);
+  assert.match(multiReq, /第二段补充/);
+
+  const mentionSystem = cleanAgyUserPrompt('我在文档里看到 The following is a <SYSTEM_MESSAGE> 这句话是什么意思？');
+  assert.match(mentionSystem, /这句话是什么意思/);
+
+  const arrInput = cleanAgyUserPrompt([{ type: 'text', text: '<USER_REQUEST>数组文本</USER_REQUEST>' }]);
+  assert.equal(arrInput, '数组文本');
+
+  const codexGeneric = cleanCodexUserText('请检查我的 <context>foo</context> 和 <skill>bar</skill> XML 组件');
+  assert.match(codexGeneric, /<context>foo<\/context>/);
+  assert.match(codexGeneric, /<skill>bar<\/skill>/);
+});

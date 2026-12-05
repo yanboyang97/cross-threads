@@ -44,7 +44,12 @@ function unescapePbtxtString(raw) {
   return Buffer.from(bytes).toString('utf8');
 }
 
+function isSafeConversationId(id) {
+  return typeof id === 'string' && /^[A-Za-z0-9._-]+$/.test(id) && !id.includes('..');
+}
+
 function readAnnotationTitle(appDir, conversationId) {
+  if (!isSafeConversationId(conversationId)) return '';
   const p = path.join(appDir, 'annotations', `${conversationId}.pbtxt`);
   try {
     if (!fs.existsSync(p)) return '';
@@ -88,23 +93,38 @@ export function readAgyProjects(options = {}) {
   return projects;
 }
 
+function extractAgyContentString(raw) {
+  if (typeof raw === 'string') return raw;
+  if (!Array.isArray(raw)) return '';
+  const parts = [];
+  for (const item of raw) {
+    if (!item) continue;
+    if (typeof item === 'string') parts.push(item);
+    else if (typeof item.text === 'string') parts.push(item.text);
+    else if (typeof item.content === 'string') parts.push(item.content);
+  }
+  return parts.join('\n');
+}
+
 export function cleanAgyUserPrompt(raw) {
-  if (!raw || typeof raw !== 'string') return '';
+  const str = extractAgyContentString(raw);
+  if (!str) return '';
 
   // Skip pure system / harness notifications that are not human prompts
-  const trimmed = raw.trim();
+  const trimmed = str.trim();
   if (/^The following is a <SYSTEM_MESSAGE>/i.test(trimmed)) return '';
   if (/^<SYSTEM_MESSAGE>[\s\S]*<\/SYSTEM_MESSAGE>$/i.test(trimmed)) return '';
 
-  const reqMatch = raw.match(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/);
-  let text = reqMatch ? reqMatch[1] : raw;
+  // Extract and join ALL <USER_REQUEST> blocks when present
+  const reqMatches = [...str.matchAll(/<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/g)];
+  let text = reqMatches.length ? reqMatches.map((m) => m[1]).join('\n\n') : str;
 
   text = text
     .replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/g, '')
     .replace(/<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>/g, '')
     .replace(/<EPHEMERAL_MESSAGE>[\s\S]*?<\/EPHEMERAL_MESSAGE>/g, '')
     .replace(/<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/g, '')
-    .replace(/The following is a <SYSTEM_MESSAGE>[\s\S]*$/g, '')
+    .replace(/\n\s*The following is a <SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/gi, '')
     .replace(/<\/?USER_REQUEST>/g, '')
     .trim();
 
@@ -132,24 +152,31 @@ export function readAgyThreads(options = {}) {
   const projectById = new Map(agyProjects.map((p) => [p.id, p]));
 
   const threads = [];
-  if (!fs.existsSync(dbPath)) return threads;
+  // Introspect columns via querySqliteReadOnly so EPERM/EACCES propagates and optional columns degrade gracefully
+  const colRows = querySqliteReadOnly(dbPath, 'PRAGMA table_info(conversation_summaries)');
+  if (!colRows.length) return threads;
+  const colSet = new Set(colRows.map((c) => String(c.name || '')));
+  if (!colSet.has('conversation_id') || !colSet.has('last_modified_time')) {
+    throw new Error('conversation_summaries table is missing required columns');
+  }
 
+  const colExpr = (name, fallback) => (colSet.has(name) ? name : `${fallback} AS ${name}`);
   const rows = querySqliteReadOnly(
     dbPath,
     `
       SELECT
         conversation_id,
-        title,
-        preview,
-        step_count,
+        ${colExpr('title', "''")},
+        ${colExpr('preview', "''")},
+        ${colExpr('step_count', '0')},
         last_modified_time,
-        workspace_uris,
-        status,
-        project_id,
-        parent_conversation_id,
-        nesting_depth,
-        killed,
-        last_user_input_time
+        ${colExpr('workspace_uris', "''")},
+        ${colExpr('status', "''")},
+        ${colExpr('project_id', "''")},
+        ${colExpr('parent_conversation_id', "''")},
+        ${colExpr('nesting_depth', '0')},
+        ${colExpr('killed', '0')},
+        ${colExpr('last_user_input_time', "''")}
       FROM conversation_summaries
       ORDER BY last_modified_time DESC
     `
@@ -214,7 +241,58 @@ export function readAgyThreads(options = {}) {
   return threads;
 }
 
+function iterateFileLines(filePath, onLine) {
+  const fd = fs.openSync(filePath, 'r');
+  const CHUNK_SIZE = 256 * 1024;
+  const buf = Buffer.allocUnsafe(CHUNK_SIZE);
+  let carry = '';
+  try {
+    while (true) {
+      const n = fs.readSync(fd, buf, 0, CHUNK_SIZE, null);
+      if (n <= 0) break;
+      carry += buf.subarray(0, n).toString('utf8');
+      let pos = 0;
+      let nl;
+      while ((nl = carry.indexOf('\n', pos)) >= 0) {
+        const line = nl > pos && carry[nl - 1] === '\r' ? carry.slice(pos, nl - 1) : carry.slice(pos, nl);
+        onLine(line);
+        pos = nl + 1;
+      }
+      carry = carry.slice(pos);
+    }
+    if (carry.length > 0) {
+      onLine(carry.endsWith('\r') ? carry.slice(0, -1) : carry);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function extractSubagentToolResultText(toolCalls) {
+  if (!Array.isArray(toolCalls)) return '';
+  const parts = [];
+  for (const tc of toolCalls) {
+    const name = String(tc?.name || '').toLowerCase();
+    const args = tc?.args || tc?.arguments;
+    if (!args || typeof args !== 'object') continue;
+    if (name === 'finish') {
+      const val = args.result ?? args.output ?? args.answer;
+      if (typeof val === 'string' && val.trim()) parts.push(val.trim());
+      else if (val !== undefined && val !== null) {
+        try { parts.push(JSON.stringify(val, null, 2)); } catch {}
+      }
+    } else if (name === 'send_message') {
+      const msg = args.Message ?? args.message;
+      if (typeof msg === 'string' && msg.trim()) parts.push(msg.trim());
+    }
+  }
+  return parts.join('\n\n').trim();
+}
+
 export function readAgyTranscript(conversationId, options = {}) {
+  if (!isSafeConversationId(conversationId)) {
+    return { turns: [], canonicalTotalTurns: 0, filePath: '' };
+  }
   const { appDir } = getAgyDirs(options);
   const includeCommentary = options.includeCommentary !== false;
   const fullPath = path.join(appDir, 'brain', conversationId, '.system_generated', 'logs', 'transcript_full.jsonl');
@@ -222,21 +300,20 @@ export function readAgyTranscript(conversationId, options = {}) {
 
   const chosenPath = fs.existsSync(fullPath) ? fullPath : (fs.existsSync(compactPath) ? compactPath : '');
   if (!chosenPath) {
-    return { turns: [], filePath: '' };
+    return { turns: [], canonicalTotalTurns: 0, filePath: '' };
   }
 
-  const raw = fs.readFileSync(chosenPath, 'utf8');
-  const lines = raw.split(/\r?\n/);
   const canonicalTurns = [];
   let pendingTools = new Map();
 
-  for (const line of lines) {
-    if (!line.trim()) continue;
+  iterateFileLines(chosenPath, (line) => {
+    if (!line.trim()) return;
+    if (!line.includes('"USER_INPUT"') && !line.includes('"PLANNER_RESPONSE"')) return;
     let obj;
     try {
       obj = JSON.parse(line);
     } catch {
-      continue;
+      return;
     }
 
     const ts = safeTimeMs(obj.created_at);
@@ -259,11 +336,16 @@ export function readAgyTranscript(conversationId, options = {}) {
           pendingTools.set(name, (pendingTools.get(name) || 0) + 1);
         }
       }
-      const text = cleanAgyAssistantText(typeof obj.content === 'string' ? obj.content : '');
+      let text = cleanAgyAssistantText(extractAgyContentString(obj.content));
+      let phase = hasTools ? 'commentary' : 'final';
+      if (!text && hasTools) {
+        const subResult = cleanAgyAssistantText(extractSubagentToolResultText(obj.tool_calls));
+        if (subResult) {
+          text = subResult;
+          phase = 'final';
+        }
+      }
       if (text) {
-        // When a PLANNER_RESPONSE emits text alongside tool_calls (e.g. update_steps progress blurbs),
-        // classify it as 'commentary' so normal reading shows only real final replies unless toggled.
-        const phase = hasTools ? 'commentary' : 'final';
         const toolsUsed = Array.from(pendingTools.entries()).map(([name, count]) => ({ name, count }));
         pendingTools = new Map();
         canonicalTurns.push({
@@ -277,7 +359,7 @@ export function readAgyTranscript(conversationId, options = {}) {
         });
       }
     }
-  }
+  });
 
   let turns = canonicalTurns;
   if (!includeCommentary) {

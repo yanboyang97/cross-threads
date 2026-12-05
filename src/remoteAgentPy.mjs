@@ -30,8 +30,12 @@ def ro_query(db_path, sql, params=()):
     if not db_path or not os.path.isfile(db_path):
         return []
     try:
-        uri = "file:" + db_path.replace("?", "%3F").replace("#", "%23") + "?mode=ro"
+        norm = db_path.replace("\\", "/")
+        if len(norm) >= 2 and norm[1] == ":" and not norm.startswith("/"):
+            norm = "/" + norm
+        uri = "file:" + norm.replace("%", "%25").replace("?", "%3F").replace("#", "%23") + "?mode=ro"
         conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+        conn.text_factory = lambda b: b.decode("utf-8", "replace")
         conn.row_factory = sqlite3.Row
         cur = conn.execute(sql, params)
         rows = [dict(r) for r in cur.fetchall()]
@@ -58,38 +62,51 @@ def uri_to_path(uri):
     return p
 
 
+def _normalize_epoch_num(n):
+    if n <= 0:
+        return 0
+    if n >= 1e17:
+        return int(n // 1000000)
+    if n >= 1e14:
+        return int(n // 1000)
+    return int(n * 1000) if n < 1e12 else int(n)
+
+
 def safe_time_ms(val):
     if val is None or val == "":
         return 0
     if isinstance(val, (int, float)):
-        if val <= 0:
-            return 0
-        return int(val * 1000) if val < 1e12 else int(val)
+        return _normalize_epoch_num(val)
     if isinstance(val, str):
         s = val.strip()
         if not s:
             return 0
         if re.match(r"^\d+(\.\d+)?$", s):
-            n = float(s)
-            return int(n * 1000) if n < 1e12 else int(n)
+            try:
+                return _normalize_epoch_num(float(s))
+            except Exception:
+                return 0
         m = re.match(
-            r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?\s*(Z|[+-]\d{2}:?\d{2})?(?:\s+[A-Za-z0-9/_+-]+)?$",
+            r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?\s*(Z|[+-]\d{2}:?\d{2})?(?:\s+[A-Za-z0-9/_+.-]+)*(?:\s+m=[+-]?\d+(?:\.\d+)?)?$",
             s,
         )
         if m:
-            yr, mo, dy, hr, mi, sc = [int(m.group(i)) for i in range(1, 7)]
-            frac = m.group(7) or "0"
-            ms = int((frac + "000")[:3])
-            tz = m.group(8) or "Z"
-            dt = datetime.datetime(yr, mo, dy, hr, mi, sc)
-            ts = calendar.timegm(dt.timetuple())
-            if tz and tz != "Z":
-                sign = 1 if tz[0] == "+" else -1
-                tz_clean = tz[1:].replace(":", "")
-                off_h = int(tz_clean[:2])
-                off_m = int(tz_clean[2:4]) if len(tz_clean) >= 4 else 0
-                ts -= sign * (off_h * 3600 + off_m * 60)
-            return ts * 1000 + ms
+            try:
+                yr, mo, dy, hr, mi, sc = [int(m.group(i)) for i in range(1, 7)]
+                frac = m.group(7) or "0"
+                ms = int((frac + "000")[:3])
+                tz = m.group(8) or "Z"
+                dt = datetime.datetime(yr, mo, dy, hr, mi, sc)
+                ts = calendar.timegm(dt.timetuple())
+                if tz and tz != "Z":
+                    sign = 1 if tz[0] == "+" else -1
+                    tz_clean = tz[1:].replace(":", "")
+                    off_h = int(tz_clean[:2])
+                    off_m = int(tz_clean[2:4]) if len(tz_clean) >= 4 else 0
+                    ts -= sign * (off_h * 3600 + off_m * 60)
+                return ts * 1000 + ms
+            except Exception:
+                return 0
     return 0
 
 
@@ -116,7 +133,13 @@ def unescape_pbtxt(raw):
     return out.decode("utf-8", errors="replace")
 
 
+def is_safe_thread_id(cid):
+    return isinstance(cid, str) and bool(re.match(r"^[A-Za-z0-9._-]+$", cid)) and (".." not in cid)
+
+
 def read_annotation_title(cid):
+    if not is_safe_thread_id(cid):
+        return ""
     p = os.path.join(AGY_APP, "annotations", cid + ".pbtxt")
     if not os.path.isfile(p):
         return ""
@@ -130,6 +153,14 @@ def read_annotation_title(cid):
 
 
 def clean_agy_user(raw):
+    if isinstance(raw, list):
+        parts = []
+        for b in raw:
+            if isinstance(b, str):
+                parts.append(b)
+            elif isinstance(b, dict) and isinstance(b.get("text"), str):
+                parts.append(b["text"])
+        raw = "\n".join(parts)
     if not raw or not isinstance(raw, str):
         return ""
     trimmed = raw.strip()
@@ -137,11 +168,10 @@ def clean_agy_user(raw):
         return ""
     if re.match(r"^<SYSTEM_MESSAGE>[\s\S]*</SYSTEM_MESSAGE>$", trimmed):
         return ""
-    m = re.search(r"<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>", raw)
-    text = m.group(1) if m else raw
+    req_matches = [m.strip() for m in re.findall(r"<USER_REQUEST>\s*([\s\S]*?)\s*</USER_REQUEST>", raw) if m.strip()]
+    text = "\n\n".join(req_matches) if req_matches else raw
     for tag in ("ADDITIONAL_METADATA", "USER_SETTINGS_CHANGE", "EPHEMERAL_MESSAGE", "SYSTEM_MESSAGE"):
         text = re.sub(r"<" + tag + r">[\s\S]*?</" + tag + r">", "", text)
-    text = re.sub(r"The following is a <SYSTEM_MESSAGE>[\s\S]*$", "", text)
     text = re.sub(r"</?USER_REQUEST>", "", text)
     return text.strip()
 
@@ -185,8 +215,8 @@ def clean_codex_user(text):
         s = re.sub(r"^\s*#\s*AGENTS\.md instructions for [^\r\n]*\r?\n*", "", s, flags=re.IGNORECASE)
     block_tags = (
         "environment_context", "app-context", "INSTRUCTIONS", "user_instructions",
-        "permissions", "collaboration_mode", "turn_aborted", "skill",
-        "skills_instructions", "system-reminder", "attached_files", "ide_context", "context",
+        "permissions", "collaboration_mode", "turn_aborted",
+        "skills_instructions", "system-reminder", "attached_files", "ide_context",
     )
     for tag in block_tags:
         s = re.sub(r"<" + tag + r"\b[^>]*>[\s\S]*?</" + tag + r"(?:\s+[^>]*)?>", "", s, flags=re.IGNORECASE)
@@ -408,7 +438,7 @@ def read_codex_data(include_archived=False, include_subagents=False):
             "createdAt": safe_time_ms(r.get("created_at")),
             "archived": bool(r.get("archived")),
             "isSubagent": is_sub,
-            "hasTranscript": bool(rpath and os.path.isfile(rpath)),
+            "hasTranscript": bool(rpath and (os.path.isfile(rpath) or (not rpath.lower().endswith(".zst") and os.path.isfile(rpath + ".zst")))),
         })
     return projs, threads
 
@@ -478,10 +508,8 @@ def build_index(args):
         "latestUpdatedAt": 0,
     }
 
-    def sorted_roots():
-        return sorted(proj_map.values(), key=lambda x: len(x["key"]), reverse=True)
-
-    roots_list = sorted_roots()
+    # Only registered projects participate in containment matching; ad-hoc cwds match by exact key only
+    registered_roots = sorted(proj_map.values(), key=lambda x: len(x["key"]), reverse=True)
     out_threads = []
     for t in agy_threads + codex_threads:
         cp = t.get("projectPath") or ""
@@ -489,13 +517,13 @@ def build_index(args):
             proj = general
         else:
             proj = None
-            for cand in roots_list:
+            for cand in registered_roots:
                 if is_path_inside(cp, cand["path"]):
                     proj = cand
                     break
             if not proj:
-                proj = upsert(cp, t.get("sourceProjectName") or basename_pretty(cp), t["source"]) or general
-                roots_list = sorted_roots()
+                norm_cp = uri_to_path(cp)
+                proj = proj_map.get(norm_cp) or upsert(cp, t.get("sourceProjectName") or basename_pretty(cp), t["source"]) or general
 
         if t["source"] == "agy":
             proj["agyCount"] += 1
@@ -516,6 +544,7 @@ def build_index(args):
             "projectKey": proj["key"],
             "projectName": proj["name"],
             "projectPath": proj["path"] or cp,
+            "threadCwd": cp,
             "updatedAt": t["updatedAt"],
             "createdAt": t["createdAt"],
             "archived": t["archived"],
@@ -550,6 +579,8 @@ def build_index(args):
 
 
 def read_agy_turns(cid, include_commentary=False):
+    if not is_safe_thread_id(cid):
+        return []
     full = os.path.join(AGY_APP, "brain", cid, ".system_generated", "logs", "transcript_full.jsonl")
     comp = os.path.join(AGY_APP, "brain", cid, ".system_generated", "logs", "transcript.jsonl")
     chosen = full if os.path.isfile(full) else (comp if os.path.isfile(comp) else "")
@@ -560,6 +591,8 @@ def read_agy_turns(cid, include_commentary=False):
     with open(chosen, "r", encoding="utf-8", errors="replace") as f:
         for line in f:
             if not line.strip():
+                continue
+            if ('"USER_INPUT"' not in line) and ('"PLANNER_RESPONSE"' not in line):
                 continue
             try:
                 obj = json.loads(line)
@@ -581,8 +614,35 @@ def read_agy_turns(cid, include_commentary=False):
                         pending_tools[nm] = pending_tools.get(nm, 0) + 1
                 raw_c = obj.get("content")
                 txt = raw_c.strip() if isinstance(raw_c, str) else ""
+                phase = "commentary" if has_tools else "final"
+                if not txt and has_tools:
+                    sub_parts = []
+                    for tc in tcs:
+                        if not isinstance(tc, dict):
+                            continue
+                        nm = str(tc.get("name") or "").lower()
+                        targs = tc.get("args") or tc.get("arguments")
+                        if not isinstance(targs, dict):
+                            continue
+                        if nm == "finish":
+                            val = targs.get("result")
+                            if val is None:
+                                val = targs.get("output")
+                            if isinstance(val, str) and val.strip():
+                                sub_parts.append(val.strip())
+                            elif val is not None:
+                                try:
+                                    sub_parts.append(json.dumps(val, ensure_ascii=False, indent=2))
+                                except Exception:
+                                    pass
+                        elif nm == "send_message":
+                            msg = targs.get("Message") or targs.get("message")
+                            if isinstance(msg, str) and msg.strip():
+                                sub_parts.append(msg.strip())
+                    if sub_parts:
+                        txt = "\n\n".join(sub_parts)
+                        phase = "final"
                 if txt:
-                    phase = "commentary" if has_tools else "final"
                     tools_used = [{"name": k, "count": v} for k, v in pending_tools.items()]
                     pending_tools = {}
                     canonical_turns.append({
@@ -789,14 +849,59 @@ def read_codex_canonical_from_history_db(hdb, tid):
     return canonical_turns
 
 
-def read_codex_canonical_from_rollout(rpath):
+def resolve_readable_rollout(rpath):
+    if not rpath:
+        return "", False
+    if os.path.isfile(rpath):
+        return rpath, rpath.lower().endswith(".zst")
+    if not rpath.lower().endswith(".zst") and os.path.isfile(rpath + ".zst"):
+        return rpath + ".zst", True
+    return "", False
+
+
+def _iter_rollout_lines(rpath, compressed):
+    if not compressed:
+        with open(rpath, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                yield line
+        return
+    # Try Python zstandard first, then zstd CLI
+    try:
+        import zstandard
+        with open(rpath, "rb") as f:
+            dctx = zstandard.ZstdDecompressor()
+            data = dctx.decompress(f.read())
+        for line in data.decode("utf-8", errors="replace").splitlines():
+            yield line
+        return
+    except Exception:
+        pass
+    zstd_bin = shutil.which("zstd")
+    if zstd_bin:
+        proc = subprocess.Popen([zstd_bin, "-dc", rpath], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        try:
+            for raw_ln in proc.stdout:
+                yield raw_ln.decode("utf-8", errors="replace")
+        finally:
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+
+def read_codex_canonical_from_rollout(rpath, compressed=False):
     if not rpath or not os.path.isfile(rpath):
         return [], False
     records = []
     has_event_user_msg = False
-    with open(rpath, "r", encoding="utf-8", errors="replace") as f:
-        for line in f:
+    try:
+        for line in _iter_rollout_lines(rpath, compressed):
             if not line.strip():
+                continue
+            if ('"event_msg"' not in line) and ('"response_item"' not in line):
                 continue
             try:
                 obj = json.loads(line)
@@ -809,6 +914,8 @@ def read_codex_canonical_from_rollout(rpath):
                 it = (pl.get("item") or {}).get("type") if isinstance(pl.get("item"), dict) else None
                 if pt == "user_message" or (pt == "item_completed" and it in ("UserMessage", "userMessage")):
                     has_event_user_msg = True
+    except Exception:
+        return [], False
 
     turn_groups = []
     current_group = [None]
@@ -894,7 +1001,13 @@ def read_codex_canonical_from_rollout(rpath):
             n = max(0, int(num_turns or 0))
         except Exception:
             n = 0
-        if n > 0 and turn_groups:
+        if n <= 0 or not turn_groups:
+            return
+        user_group_indices = [idx for idx, grp in enumerate(turn_groups) if any(m.get("role") == "user" for m in grp["messages"])]
+        if user_group_indices:
+            drop_from = user_group_indices[0] if n >= len(user_group_indices) else user_group_indices[len(user_group_indices) - n]
+            del turn_groups[drop_from:]
+        else:
             del turn_groups[max(0, len(turn_groups) - n):]
 
     for obj in records:
@@ -956,16 +1069,27 @@ def read_codex_turns(tid, include_commentary=False):
     hdb = os.path.join(CODEX_DIR, "thread_history_1.sqlite")
     sdb = os.path.join(CODEX_DIR, "state_5.sqlite")
     trows = ro_query(sdb, "SELECT rollout_path FROM threads WHERE id = ?", (tid,))
-    rpath = uri_to_path(trows[0]["rollout_path"]) if trows and trows[0].get("rollout_path") else ""
-    has_rollout = bool(rpath and os.path.isfile(rpath))
+    raw_rpath = uri_to_path(trows[0]["rollout_path"]) if trows and trows[0].get("rollout_path") else ""
+    rpath, compressed = resolve_readable_rollout(raw_rpath)
+    has_rollout = bool(rpath)
 
-    if not has_rollout or is_history_db_complete_for_rollout(hdb, tid, rpath):
+    can_decompress = True
+    if compressed:
+        can_decompress = bool(shutil.which("zstd"))
+        if not can_decompress:
+            try:
+                import zstandard  # noqa: F401
+                can_decompress = True
+            except Exception:
+                can_decompress = False
+
+    if (not has_rollout) or (compressed and not can_decompress) or ((not compressed) and is_history_db_complete_for_rollout(hdb, tid, rpath)):
         db_turns = read_codex_canonical_from_history_db(hdb, tid)
         if db_turns:
             return filter_canonical_turns(db_turns, include_commentary)
 
-    if has_rollout:
-        canonical_turns, saw_rollback = read_codex_canonical_from_rollout(rpath)
+    if has_rollout and can_decompress:
+        canonical_turns, saw_rollback = read_codex_canonical_from_rollout(rpath, compressed=compressed)
         if canonical_turns or saw_rollback:
             return filter_canonical_turns(canonical_turns, include_commentary)
 
@@ -977,13 +1101,16 @@ def read_codex_turns(tid, include_commentary=False):
 
 def cmd_read(args):
     src = args.get("source") or ""
-    tid = args.get("id")
+    tid = str(args.get("id") or "").strip()
+    if not is_safe_thread_id(tid):
+        return {"error": "无效的对话 ID 格式: " + tid}
     inc = bool(args.get("includeCommentary"))
+    # Use limit=0 so older threads past the newest 500 retain their real title/projectPath/threadCwd
     idx = build_index({
         "source": src if src in ("agy", "codex") else "all",
         "includeArchived": True,
         "includeSubagents": True,
-        "limit": 500,
+        "limit": 0,
         "projectLabelHints": args.get("projectLabelHints") or {},
     })
     meta = None
@@ -993,13 +1120,17 @@ def cmd_read(args):
             src = t["source"]
             break
     if not src:
-        t_full = os.path.join(AGY_APP, "brain", str(tid), ".system_generated", "logs", "transcript_full.jsonl")
-        t_cmp = os.path.join(AGY_APP, "brain", str(tid), ".system_generated", "logs", "transcript.jsonl")
+        t_full = os.path.join(AGY_APP, "brain", tid, ".system_generated", "logs", "transcript_full.jsonl")
+        t_cmp = os.path.join(AGY_APP, "brain", tid, ".system_generated", "logs", "transcript.jsonl")
         src = "agy" if (os.path.isfile(t_full) or os.path.isfile(t_cmp)) else "codex"
     turns = read_agy_turns(tid, inc) if src == "agy" else read_codex_turns(tid, inc)
+    all_canonical = read_agy_turns(tid, True) if (not inc and src == "agy") else (read_codex_turns(tid, True) if not inc else turns)
+    if (meta is None) and (not turns) and (not all_canonical):
+        return {"error": "未找到远端对话: " + str(src) + ":" + tid}
     return {
-        "thread": meta or {"source": src, "id": tid, "title": str(src).upper() + " " + str(tid)[:8], "projectKey": GENERAL_KEY, "projectName": "未知项目", "projectPath": "", "updatedAt": 0},
+        "thread": meta or {"source": src, "id": tid, "title": str(src).upper() + " " + tid[:8], "projectKey": GENERAL_KEY, "projectName": "未知项目", "projectPath": "", "threadCwd": "", "updatedAt": 0},
         "totalTurns": len(turns),
+        "canonicalTotalTurns": len(all_canonical),
         "turns": turns,
     }
 
@@ -1011,6 +1142,8 @@ def cmd_search(args):
     proj_filter = (args.get("project") or "").strip().lower()
     limit = min(max(int(args.get("limit") or 20), 1), 60)
     scan_offset = max(0, int(args.get("scanOffset") or 0))
+    meta_offset = max(0, int(args.get("metaOffset") or 0))
+    skip_metadata = bool(args.get("skipMetadata")) or (scan_offset > 0)
     scan_limit = min(max(int(args.get("scanLimit") or 35), 5), 150)
 
     idx = build_index({
@@ -1030,18 +1163,27 @@ def cmd_search(args):
                 continue
         cands.append(t)
 
-    matches = []
+    all_meta = []
     meta_seen = set()
     for t in cands:
         hay = (t["title"] + "\n" + (t.get("preview") or "") + "\n" + (t.get("memorySummary") or "") + "\n" + (t.get("id") or "")).lower()
         if ql in hay:
             key = (t["source"], t["id"])
             meta_seen.add(key)
-            if scan_offset == 0:
-                item = dict(t)
-                item["matchType"] = "metadata"
-                item["snippet"] = t.get("preview") or t["title"]
-                matches.append(item)
+            item = dict(t)
+            item["matchType"] = "metadata"
+            item["snippet"] = t.get("preview") or t["title"]
+            all_meta.append(item)
+
+    matches = []
+    has_more_meta = False
+    next_meta_offset = None
+    if not skip_metadata:
+        meta_page = all_meta[meta_offset : meta_offset + limit]
+        matches.extend(meta_page)
+        if meta_offset + len(meta_page) < len(all_meta):
+            has_more_meta = True
+            next_meta_offset = meta_offset + len(meta_page)
 
     body_cands = [t for t in cands if (t["source"], t["id"]) not in meta_seen]
     window = body_cands[scan_offset : scan_offset + scan_limit]
@@ -1069,6 +1211,7 @@ def cmd_search(args):
 
     scanned_through = min(scan_offset + scanned, len(body_cands))
     has_more = scanned_through < len(body_cands)
+    needs_skip_meta = has_more and (scanned_through == scan_offset)
     return {
         "threads": matches[:limit],
         "totalMatching": len(matches),
@@ -1076,12 +1219,16 @@ def cmd_search(args):
             "totalCandidates": len(cands),
             "metadataScanned": len(cands),
             "metadataMatches": len(meta_seen),
+            "metadataOffset": len(meta_seen) if skip_metadata else meta_offset,
+            "hasMoreMetadata": has_more_meta,
+            "nextMetaOffset": next_meta_offset,
             "contentEligible": len(body_cands),
             "contentScanOffset": scan_offset,
             "contentScanned": scanned,
             "contentScannedThrough": scanned_through,
             "hasMoreContent": has_more,
             "nextScanOffset": scanned_through if has_more else None,
+            "nextScanRequiresSkipMetadata": needs_skip_meta,
             "stoppedEarlyByLimit": stopped_early,
         },
     }
@@ -1104,7 +1251,9 @@ def find_node():
         seen.add(c)
         try:
             ver = subprocess.check_output([c, "-v"], stderr=subprocess.STDOUT, timeout=3).decode("utf-8", "replace").strip()
-            return c, ver
+            m = re.match(r"v(\d+)\.", ver)
+            if m and int(m.group(1)) >= 18:
+                return c, ver
         except Exception:
             pass
     return "", ""
@@ -1144,15 +1293,17 @@ def cmd_probe():
 BLOCKED_BASENAMES = set([
     "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", "id_xmss", "id_ed25519_sk", "id_ecdsa_sk",
     ".netrc", "_netrc", ".git-credentials", ".npmrc", ".yarnrc.yml", ".pypirc", ".pgpass", ".my.cnf",
+    ".envrc", ".vault-token", ".s3cfg", ".boto",
     "shadow", "gshadow", "master.passwd", "authorized_keys",
-    "credentials.json", "application_default_credentials.json", "auth.json", "cookies.sqlite", "login data",
+    "credentials.json", "credentials.db", "adc.json", "application_default_credentials.json", "auth.json",
+    "cookies.sqlite", "logins.json", "key4.db", "cert9.db", "signons.sqlite", "login data",
     ".bash_history", ".zsh_history", ".python_history", ".node_repl_history", "consolehost_history.txt",
     ".env", ".env.local", ".env.production", ".env.development",
 ])
 SAFE_ENV_BASENAMES = set([
     ".env.example", ".env.sample", ".env.template", ".env.dist", ".env.schema",
 ])
-BLOCKED_EXTS = set([".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".ppk", ".ovpn", ".pkcs12"])
+BLOCKED_EXTS = set([".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".ppk", ".ovpn", ".pkcs12", ".tfstate", ".tfvars"])
 SENSITIVE_ROOT_SEGMENTS = set([".ssh", ".aws", ".gnupg", ".kube", ".docker", ".azure", ".codex", ".git"])
 IMAGE_MIME_BY_EXT = {
     ".png": "image/png",
@@ -1166,13 +1317,17 @@ IMAGE_MIME_BY_EXT = {
 
 
 def assert_safe_readable_path(p):
+    if "\x00" in p:
+        raise ValueError("出于安全策略，文件路径不能包含空字节")
     norm = os.path.normpath(p)
     lower = norm.replace("\\", "/").lower()
     raw_base = os.path.basename(norm).lower()
     base = raw_base.rstrip(". ") or raw_base
     ext = os.path.splitext(base)[1].lower()
-    if base in BLOCKED_BASENAMES or ext in BLOCKED_EXTS:
+    if base in BLOCKED_BASENAMES or ext in BLOCKED_EXTS or base.endswith(".tfstate.backup"):
         raise ValueError("出于安全策略，只读链接访问已屏蔽私钥与凭据类文件: " + base)
+    if re.match(r"^id_(?:rsa|dsa|ecdsa|ed25519|xmss)(?:[._-]|$)", base) and not base.endswith(".pub"):
+        raise ValueError("出于安全策略，只读链接访问已屏蔽私钥文件: " + base)
     if (base == ".env" or base.startswith(".env.")) and base not in SAFE_ENV_BASENAMES:
         raise ValueError("出于安全策略，只读链接访问已屏蔽环境变量凭据文件: " + base)
     if re.search(r"/\.ssh(?:/|$)", lower) and not re.search(r"/\.ssh/[^/]+\.pub$", lower):
@@ -1182,6 +1337,8 @@ def assert_safe_readable_path(p):
         or re.search(r"/\.gnupg(?:/|$)", lower)
         or re.search(r"/\.kube(?:/|$)", lower)
         or re.search(r"/\.azure(?:/|$)", lower)
+        or re.search(r"/\.git/config$", lower)
+        or re.search(r"/\.cargo/credentials(?:\.toml)?$", lower)
         or re.search(r"/\.config/gcloud(?:/|$)", lower)
         or re.search(r"/\.config/gh/hosts\.yml$", lower)
         or re.search(r"/\.docker/config\.json$", lower)
@@ -1189,7 +1346,7 @@ def assert_safe_readable_path(p):
         or re.search(r"/\.gemini/(?:oauth_creds|google_accounts|[^/]*credentials[^/]*|[^/]*token[^/]*)\.json$", lower)
     ):
         raise ValueError("出于安全策略，禁止通过链接工具读取凭据目录文件: " + base)
-    if re.match(r"^/dev(?:/|$)", lower) or re.match(r"^/proc/[^/]+/(?:environ|cmdline|mem|maps|fd(?:/|$))", lower):
+    if re.match(r"^/dev(?:/|$)", lower) or re.match(r"^/proc/.*/(?:environ|cmdline|mem|maps|fd(?:/|$))", lower):
         raise ValueError("出于安全策略，禁止读取系统特殊设备或进程敏感文件: " + norm)
     return norm
 
@@ -1421,12 +1578,32 @@ def cmd_read_file(args):
     base_dir = (args.get("baseDir") or "").strip()
     if raw_path.startswith("~"):
         raw_path = os.path.expanduser(raw_path)
+    if base_dir.startswith("~"):
+        base_dir = os.path.expanduser(base_dir)
     if base_dir and not os.path.isabs(raw_path):
         raw_path = os.path.join(base_dir, raw_path)
     try:
         candidate_path = assert_safe_readable_path(raw_path)
     except Exception as e:
         return {"ok": False, "error": str(e)}
+
+    enforce_roots = bool(args.get("enforceAllowedRoots"))
+    raw_allowed_roots = args.get("allowedRoots") or []
+    real_allowed_roots = resolve_real_allowed_roots(raw_allowed_roots) if enforce_roots else []
+    if enforce_roots:
+        lex_roots = []
+        for r in raw_allowed_roots:
+            if isinstance(r, str) and r.strip():
+                exp = os.path.normpath(os.path.expanduser(r.strip()))
+                if is_safe_allowed_read_root(exp):
+                    lex_roots.append(exp)
+        in_lex = any(_is_path_inside(candidate_path, root) for root in lex_roots)
+        in_real_pre = any(_is_path_inside(candidate_path, root) for root in real_allowed_roots)
+        if not (in_lex or in_real_pre):
+            return {
+                "ok": False,
+                "error": "出于安全策略，模型仅允许读取该远端主机获准目录（已索引项目目录、Artifact 目录或已配置白名单目录）内的文件；目标路径不在允许范围内: " + candidate_path,
+            }
 
     if not os.path.exists(candidate_path):
         return {"ok": False, "error": "远端文件或目录不存在: " + candidate_path}
@@ -1436,8 +1613,6 @@ def cmd_read_file(args):
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
-    enforce_roots = bool(args.get("enforceAllowedRoots"))
-    real_allowed_roots = resolve_real_allowed_roots(args.get("allowedRoots") or []) if enforce_roots else []
     if enforce_roots:
         if not real_allowed_roots or not any(_is_path_inside(safe_path, root) for root in real_allowed_roots):
             return {
@@ -1576,45 +1751,88 @@ def cmd_read_file(args):
             "mtimeMs": int(st.st_mtime * 1000),
         }
 
-    max_bytes = 8 * 1024 * 1024
-    file_byte_truncated = st.st_size > max_bytes
-    with open(safe_path, "rb") as f:
-        raw_bytes = f.read(max_bytes)
-    raw_text = raw_bytes.decode("utf-8", errors="replace").replace("\r\n", "\n")
-    all_lines = raw_text.split("\n")
-    total_lines = len(all_lines)
-
+    max_stream_bytes = 128 * 1024 * 1024
     anchor_start = args.get("anchorStartLine")
     anchor_end = args.get("anchorEndLine")
     req_start = int(args.get("startLine") or 0)
     req_end = int(args.get("endLine") or 0)
 
     start_line = req_start or 1
-    end_line = req_end or total_lines
     if not req_start and anchor_start:
         start_line = max(1, int(anchor_start) - 25) if int(anchor_start) > 120 else 1
-    start_line = min(max(1, start_line), max(1, total_lines))
-    end_line = min(max(start_line, end_line), max(1, total_lines))
 
     out_lines = []
     used = 0
     actual_end = start_line - 1
-    truncated = file_byte_truncated
-    for ln in range(start_line, end_line + 1):
-        lt = all_lines[ln - 1]
-        if out_lines and used + len(lt) + 1 > max_chars:
-            truncated = True
-            break
-        if not out_lines and len(lt) > max_chars:
-            out_lines.append(lt[:max_chars])
+    cut_by_char = False
+    file_byte_truncated = False
+    total_lines = 0
+
+    if st.st_size <= 8 * 1024 * 1024:
+        with open(safe_path, "rb") as f:
+            raw_bytes = f.read()
+        raw_text = raw_bytes.decode("utf-8", errors="replace")
+        if raw_text.startswith("\ufeff"):
+            raw_text = raw_text[1:]
+        raw_text = raw_text.replace("\r\n", "\n")
+        all_lines = raw_text.split("\n")
+        total_lines = len(all_lines)
+        start_line = min(max(1, start_line), max(1, total_lines))
+        end_line = min(max(start_line, req_end or total_lines), max(1, total_lines))
+        actual_end = start_line - 1
+        for ln in range(start_line, end_line + 1):
+            lt = all_lines[ln - 1]
+            if out_lines and used + len(lt) + 1 > max_chars:
+                cut_by_char = True
+                break
+            if not out_lines and len(lt) > max_chars:
+                out_lines.append(lt[:max_chars])
+                actual_end = ln
+                cut_by_char = True
+                break
+            out_lines.append(lt)
+            used += len(lt) + 1
             actual_end = ln
-            truncated = True
-            break
-        out_lines.append(lt)
-        used += len(lt) + 1
-        actual_end = ln
-    if actual_end < total_lines:
-        truncated = True
+    else:
+        bytes_read = 0
+        with open(safe_path, "rb") as f:
+            for raw_ln in f:
+                bytes_read += len(raw_ln)
+                if bytes_read > max_stream_bytes:
+                    file_byte_truncated = True
+                    break
+                total_lines += 1
+                if total_lines < start_line:
+                    continue
+                if req_end > 0 and total_lines > req_end:
+                    if bytes_read >= 8 * 1024 * 1024:
+                        file_byte_truncated = bytes_read < st.st_size
+                        break
+                    continue
+                if cut_by_char:
+                    if bytes_read >= 8 * 1024 * 1024:
+                        file_byte_truncated = bytes_read < st.st_size
+                        break
+                    continue
+                lt = raw_ln.decode("utf-8", errors="replace").rstrip("\r\n")
+                if total_lines == 1 and lt.startswith("\ufeff"):
+                    lt = lt[1:]
+                if out_lines and used + len(lt) + 1 > max_chars:
+                    cut_by_char = True
+                    continue
+                if not out_lines and len(lt) > max_chars:
+                    out_lines.append(lt[:max_chars])
+                    actual_end = total_lines
+                    cut_by_char = True
+                    continue
+                out_lines.append(lt)
+                used += len(lt) + 1
+                actual_end = total_lines
+        if not out_lines and start_line > total_lines:
+            return {"ok": False, "error": "请求的起始行超出文件范围: L" + str(start_line) + " / L" + str(total_lines)}
+
+    has_more_lines = (actual_end < total_lines) or file_byte_truncated
+    truncated = cut_by_char or file_byte_truncated or ((not req_end) and (actual_end < total_lines))
 
     is_md = ext in (".md", ".markdown", ".mdx")
     return {
@@ -1634,16 +1852,21 @@ def cmd_read_file(args):
         "highlightStartLine": anchor_start or (req_start or None),
         "highlightEndLine": anchor_end or anchor_start or (req_end or req_start or None),
         "truncated": truncated,
-        "nextStartLine": (actual_end + 1) if actual_end < total_lines else None,
+        "nextStartLine": (actual_end + 1) if (truncated and has_more_lines) else None,
     }
 
 
 def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else "probe"
-    args = {}
+    raw_b64 = ""
     if len(sys.argv) > 2 and sys.argv[2]:
+        raw_b64 = sys.argv[2]
+    elif "_INLINE_ARGS_B64" in globals() and globals().get("_INLINE_ARGS_B64"):
+        raw_b64 = str(globals().get("_INLINE_ARGS_B64"))
+    args = {}
+    if raw_b64:
         try:
-            args = json.loads(base64.b64decode(sys.argv[2]).decode("utf-8"))
+            args = json.loads(base64.b64decode(raw_b64).decode("utf-8"))
         except Exception:
             args = {}
     if cmd == "probe":
@@ -1658,7 +1881,11 @@ def main():
         res = cmd_read_file(args)
     else:
         res = {"error": "Unknown command: " + cmd}
-    sys.stdout.write(json.dumps(res, ensure_ascii=True, default=str))
+    out_json = json.dumps(res, ensure_ascii=True, default=str)
+    if globals().get("_EMIT_SENTINEL"):
+        sys.stdout.write("\n@@CT_JSON@@" + out_json + "\n")
+    else:
+        sys.stdout.write(out_json)
 
 
 if __name__ == "__main__":

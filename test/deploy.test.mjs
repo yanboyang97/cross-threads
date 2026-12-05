@@ -213,3 +213,44 @@ test('uninstallLocal and structural TOML editor preserve indented sibling MCP ta
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('deploy TOML safety rejects dotted-key/inline-table conflicts and rejects unknown CLI flags', () => {
+  // Dotted-key conflict at top level
+  assert.throws(
+    () =>
+      upsertTomlTableBlock(
+        'mcp_servers.cross_threads.command = "node"\n',
+        ['mcp_servers', 'cross_threads'],
+        '[mcp_servers.cross_threads]\ncommand = "node"\n'
+      ),
+    /duplicate keys/i
+  );
+
+  // Inline-table conflict inside [mcp_servers]
+  assert.throws(
+    () =>
+      upsertTomlTableBlock(
+        '[mcp_servers]\ncross_threads = { command = "node" }\n',
+        ['mcp_servers', 'cross_threads'],
+        '[mcp_servers.cross_threads]\ncommand = "node"\n'
+      ),
+    /duplicate keys/i
+  );
+
+  // Unknown CLI flag must exit non-zero rather than silently deploying --all
+  assert.throws(() => {
+    execFileSync(process.execPath, [deployScriptPath, '--unknown-flag-xyz'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 5000,
+    });
+  });
+
+  // Remote installer runs smoke test before Codex config.toml and passes --no-app-tools
+  assert.match(REMOTE_INSTALL_PY, /--no-app-tools/);
+  assert.match(REMOTE_INSTALL_PY, /def _detect_conflicting_key_def/);
+  assert.ok(
+    REMOTE_INSTALL_PY.indexOf('--smoke-test') < REMOTE_INSTALL_PY.lastIndexOf('upsert_toml_table_block('),
+    'Remote installer must verify smoke test BEFORE editing ~/.codex/config.toml'
+  );
+});

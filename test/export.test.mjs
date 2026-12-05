@@ -89,6 +89,34 @@ test('sanitizeExportFilename and assertSafeExportPath block unsafe targets and d
       () => assertSafeExportPath(path.join(tmpRoot, 'notes.exe'), { ext: '.md' }),
       /扩展名必须为 \.md/
     );
+    // Block AI instruction files and agent config dirs (.codex/.gemini/.claude/AGENTS.md/GEMINI.md/SKILL.md)
+    assert.throws(
+      () => assertSafeExportPath(path.join(tmpRoot, '.codex', 'notes.md'), { ext: '.md' }),
+      /敏感目录/
+    );
+    assert.throws(
+      () => assertSafeExportPath(path.join(tmpRoot, '.gemini', 'antigravity', 'brain', 'x', 'task.md'), { ext: '.md' }),
+      /敏感目录/
+    );
+    assert.throws(
+      () => assertSafeExportPath(path.join(tmpRoot, 'AGENTS.md'), { ext: '.md' }),
+      /敏感文件名/
+    );
+    assert.throws(
+      () => assertSafeExportPath(path.join(tmpRoot, 'GEMINI.md'), { ext: '.md' }),
+      /敏感文件名/
+    );
+    assert.throws(
+      () => assertSafeExportPath(path.join(tmpRoot, 'SKILL.md'), { ext: '.md' }),
+      /敏感文件名/
+    );
+    // confineToDir blocks escaping the configured export directory
+    const confinedDir = path.join(tmpRoot, 'exports');
+    fs.mkdirSync(confinedDir, { recursive: true });
+    assert.throws(
+      () => assertSafeExportPath(path.join(tmpRoot, 'escape.md'), { ext: '.md' }, { confineToDir: confinedDir }),
+      /导出目录/
+    );
 
     const safeDir = assertSafeExportDir('~/my-exports', { homeDir: tmpRoot });
     assert.equal(safeDir, path.join(tmpRoot, 'my-exports'));
@@ -384,6 +412,45 @@ test('in-memory MCP export_thread and app_export_thread export selected turns cl
         arguments: { source: 'agy', id: 'agy-exp', format: 'markdown' },
       });
       assert.equal(path.dirname(defaultExport.structuredContent.path), exportDir);
+
+      // Security boundary: model-visible export_thread confines outputPath inside exportDir and never overwrites
+      const escapedModelExport = await client.callTool({
+        name: 'export_thread',
+        arguments: {
+          source: 'agy',
+          id: 'agy-exp',
+          format: 'markdown',
+          outputPath: path.join(tmpRoot, 'outside-model.md'),
+        },
+      });
+      assert.equal(escapedModelExport.isError, true);
+
+      const relModelExport1 = await client.callTool({
+        name: 'export_thread',
+        arguments: {
+          source: 'agy',
+          id: 'agy-exp',
+          format: 'markdown',
+          outputPath: 'nested/model-note.md',
+        },
+      });
+      assert.ok(!relModelExport1.isError);
+      assert.equal(relModelExport1.structuredContent.path, path.join(exportDir, 'nested', 'model-note.md'));
+
+      // Re-exporting to the same path via model export_thread must NOT overwrite (creates -2 suffix)
+      fs.writeFileSync(relModelExport1.structuredContent.path, 'SENTINEL_ORIGINAL', 'utf8');
+      const relModelExport2 = await client.callTool({
+        name: 'export_thread',
+        arguments: {
+          source: 'agy',
+          id: 'agy-exp',
+          format: 'markdown',
+          outputPath: 'nested/model-note.md',
+        },
+      });
+      assert.ok(!relModelExport2.isError);
+      assert.notEqual(relModelExport2.structuredContent.path, relModelExport1.structuredContent.path);
+      assert.equal(fs.readFileSync(relModelExport1.structuredContent.path, 'utf8'), 'SENTINEL_ORIGINAL');
     } finally {
       await client.close();
       await server.close();

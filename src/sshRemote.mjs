@@ -1,10 +1,18 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { resolveTargetFilePath } from './fileReader.mjs';
 import { extractThreadLinks } from './links.mjs';
 import { REMOTE_AGENT_PY } from './remoteAgentPy.mjs';
-import { assertValidSshTarget, loadHostCache, loadHostRegistry, saveHostCache, upsertManagedHost } from './sshHosts.mjs';
+import {
+  assertValidSshTarget,
+  buildSshEnv,
+  loadHostCache,
+  loadHostRegistry,
+  saveHostCache,
+  updateManagedHostStatus,
+} from './sshHosts.mjs';
 import { budgetThreadTurnsAndCitation } from './unifiedIndex.mjs';
 
 const SSH_BASE_ARGS = [
@@ -12,26 +20,27 @@ const SSH_BASE_ARGS = [
   '-o', 'ClearAllForwardings=yes',
   '-o', 'ConnectTimeout=5',
   '-o', 'StrictHostKeyChecking=accept-new',
+  '-o', 'RemoteCommand=none',
+  '-o', 'PermitLocalCommand=no',
+  '-o', 'ControlMaster=no',
+  '-o', 'ControlPath=none',
   '-T',
 ];
 
-function buildSshEnv() {
-  const env = { ...process.env };
-  if (process.platform === 'win32') {
-    // OpenSSH_for_Windows requires %ProgramData% (for ProgramData\ssh\ssh_config) and exits 255
-    // silently when MCP hosts strip it from the child environment.
-    const sysDrive = env.SYSTEMDRIVE || env.SystemDrive || 'C:';
-    if (!env.ProgramData && !env.PROGRAMDATA) {
-      env.ProgramData = `${sysDrive}\\ProgramData`;
-    }
-    if (!env.SystemRoot && env.SYSTEMROOT) {
-      env.SystemRoot = env.SYSTEMROOT;
-    }
-    if (!env.windir) {
-      env.windir = env.SystemRoot || `${sysDrive}\\Windows`;
-    }
+const JSON_SENTINEL = '@@CT_JSON@@';
+
+function parseRemoteJsonOutput(stdout) {
+  const raw = String(stdout || '');
+  const idx = raw.lastIndexOf(JSON_SENTINEL);
+  const candidate = idx >= 0 ? raw.slice(idx + JSON_SENTINEL.length).trim() : raw.trim();
+  if (!candidate) {
+    throw new Error('远端未返回有效 JSON 输出');
   }
-  return env;
+  try {
+    return JSON.parse(candidate);
+  } catch (err) {
+    throw new Error(`远端返回了非预期输出（非 JSON）: ${candidate.slice(0, 160)}`);
+  }
 }
 
 function buildSshTargetArgs(rawTarget) {
@@ -108,17 +117,16 @@ function runSshWithStdin(sshAlias, remoteCommand, stdinText, timeoutMs = 15000) 
 
 async function runRemotePy(sshAlias, cmd, argsObj = {}, timeoutMs = 15000) {
   const b64 = Buffer.from(JSON.stringify(argsObj), 'utf8').toString('base64');
+  // Keep PEP 263 coding cookie on line 1 (safe even under Python 3.6 LC_ALL=C),
+  // pass args via stdin preamble instead of the SSH command line, and frame output with @@CT_JSON@@.
+  const scriptWithArgs = `# -*- coding: utf-8 -*-\n_INLINE_ARGS_B64 = ${JSON.stringify(b64)}\n_EMIT_SENTINEL = True\n${REMOTE_AGENT_PY}`;
   const { stdout } = await runSshWithStdin(
     sshAlias,
-    `python3 - ${cmd} ${b64}`,
-    REMOTE_AGENT_PY,
+    `python3 - ${cmd}`,
+    scriptWithArgs,
     timeoutMs
   );
-  const trimmed = stdout.trim();
-  if (!trimmed) {
-    throw new Error('远端未返回有效 JSON 输出');
-  }
-  return JSON.parse(trimmed);
+  return parseRemoteJsonOutput(stdout);
 }
 
 export async function probeRemoteHost(host) {
@@ -172,7 +180,7 @@ function assertHostEnabled(host, action = '访问远端主机') {
   }
 }
 
-export async function syncRemoteHost(host, { dataDir = '', includeArchived = false, limit = 160, indexOptions = {} } = {}) {
+export async function syncRemoteHost(host, { dataDir = '', includeArchived = false, limit = 500, indexOptions = {} } = {}) {
   assertHostEnabled(host, '同步远端主机');
   try {
     const [rawIndex, probeInfo] = await Promise.all([
@@ -184,43 +192,40 @@ export async function syncRemoteHost(host, { dataDir = '', includeArchived = fal
           limit,
           projectLabelHints: host.projectLabelHints || {},
         },
-        15000
+        20000
       ),
       runRemotePy(host.sshAlias, 'probe', {}, 10000).catch(() => null),
     ]);
 
     const syncedAt = Date.now();
     const decorated = decorateRemoteIndex(host, rawIndex, syncedAt);
-    saveHostCache(dataDir, host.id, decorated);
 
-    upsertManagedHost(
+    // Reload registry before committing: if user disabled or removed the host while SSH was in flight,
+    // discard the result so we NEVER silently re-enable or re-add a disabled/removed host.
+    const statusRes = updateManagedHostStatus(
       dataDir,
+      host.id,
       {
-        id: host.id,
-        sshAlias: host.sshAlias,
-        label: host.label,
-        enabled: true,
         lastSyncedAt: syncedAt,
         lastError: '',
         remotePluginVersion: probeInfo?.remotePluginVersion ?? host.remotePluginVersion ?? '',
         remoteCodexConfigured: probeInfo?.remoteCodexConfigured ?? host.remoteCodexConfigured ?? false,
       },
-      indexOptions
+      { requireEnabled: true, options: indexOptions }
     );
+    if (!statusRes.updated) {
+      return { ok: false, abortedByStateChange: true, error: '主机在同步期间已被禁用或移除，已忽略本次同步结果', cached: null };
+    }
 
+    saveHostCache(dataDir, host.id, decorated);
     return { ok: true, data: decorated, probe: probeInfo };
   } catch (err) {
     const msg = String(err?.message || err).slice(0, 220);
-    upsertManagedHost(
+    updateManagedHostStatus(
       dataDir,
-      {
-        id: host.id,
-        sshAlias: host.sshAlias,
-        label: host.label,
-        enabled: true,
-        lastError: msg,
-      },
-      indexOptions
+      host.id,
+      { lastError: msg },
+      { requireEnabled: true, options: indexOptions }
     );
     const cached = loadHostCache(dataDir, host.id);
     return { ok: false, error: msg, cached };
@@ -247,10 +252,15 @@ export async function readRemoteThread(host, params = {}) {
     18000
   );
 
+  if (raw?.error) {
+    throw new Error(String(raw.error));
+  }
+
   const canonicalTurns = raw.turns || [];
   const visibleTurns = includeCommentary
     ? canonicalTurns
     : canonicalTurns.filter((t) => t.phase !== 'commentary');
+  const canonicalTotalTurns = Number(raw.canonicalTotalTurns) || canonicalTurns.length;
   const mode = params.mode || 'full';
   const maxChars = Math.min(Math.max(Number(params.maxChars) || 32000, 1000), 120000);
   const startTurnIndex =
@@ -283,6 +293,7 @@ export async function readRemoteThread(host, params = {}) {
     uid: `ssh:${host.id}:${resolvedSource}:${params.id}`,
     projectKey: `ssh:${host.id}:${raw.thread?.projectKey || '__general__'}`,
     projectName: raw.thread?.projectName || '未归属项目',
+    threadCwd: raw.thread?.threadCwd || raw.thread?.projectPath || '',
   };
 
   const applyBudgetToTurns = params.applyBudgetToTurns === true;
@@ -290,6 +301,8 @@ export async function readRemoteThread(host, params = {}) {
     mode,
     maxChars,
     totalTurns,
+    canonicalTotalTurns,
+    includeCommentary,
     applyBudgetToTurns,
   });
 
@@ -297,6 +310,7 @@ export async function readRemoteThread(host, params = {}) {
     thread: threadMeta,
     memorySummary: raw.thread?.memorySummary || '',
     totalTurns,
+    canonicalTotalTurns,
     turns: applyBudgetToTurns ? budgeted.turns : selectedTurns,
     returnedTurns: applyBudgetToTurns ? budgeted.turns.length : selectedTurns.length,
     truncated: budgeted.truncated,
@@ -307,10 +321,19 @@ export async function readRemoteThread(host, params = {}) {
   };
 }
 
+function safeNullableInt(val, fallback = null) {
+  if (val === null || val === undefined || val === '') return fallback;
+  const n = Number(val);
+  return Number.isFinite(n) ? Math.trunc(n) : fallback;
+}
+
 export async function readRemoteLinkedFile(host, params = {}) {
   assertHostEnabled(host, '读取远端文件');
+  // IMPORTANT: pass expandTilde: false so remote `~/...` is expanded by the remote Linux host,
+  // NOT against the local Windows os.homedir()!
   const resolvedInfo = resolveTargetFilePath(params.target || params.path || '', {
     baseDir: params.baseDir || '',
+    expandTilde: false,
   });
   const raw = await runRemotePy(
     host.sshAlias,
@@ -322,7 +345,7 @@ export async function readRemoteLinkedFile(host, params = {}) {
       endLine: params.endLine || 0,
       anchorStartLine: resolvedInfo.startLine,
       anchorEndLine: resolvedInfo.endLine,
-      page: params.page || 0,
+      page: params.page || resolvedInfo.page || 0,
       maxChars: params.maxChars || 24000,
       renderImage: Boolean(params.renderImage),
       allowedRoots: Array.isArray(params.allowedRoots) ? params.allowedRoots : [],
@@ -345,8 +368,20 @@ export async function readRemoteLinkedFile(host, params = {}) {
       })
     : { files: [], threads: [], urls: [] };
 
+  // Coerce numeric fields from remote JSON strictly to finite integers to prevent UI injection
   return {
     ...raw,
+    size: safeNullableInt(raw.size, 0),
+    mtimeMs: safeNullableInt(raw.mtimeMs, 0),
+    totalLines: safeNullableInt(raw.totalLines, null),
+    startLine: safeNullableInt(raw.startLine, null),
+    endLine: safeNullableInt(raw.endLine, null),
+    highlightStartLine: safeNullableInt(raw.highlightStartLine, null),
+    highlightEndLine: safeNullableInt(raw.highlightEndLine, null),
+    nextStartLine: safeNullableInt(raw.nextStartLine, null),
+    page: safeNullableInt(raw.page, null),
+    totalPages: safeNullableInt(raw.totalPages, null),
+    totalEntries: safeNullableInt(raw.totalEntries, null),
     hostId: host.id,
     hostLabel,
     fileUri: '',
@@ -366,6 +401,8 @@ export async function searchRemoteHost(host, params = {}) {
       includeArchived: Boolean(params.includeArchived),
       limit: params.limit || 20,
       scanOffset: Math.max(0, Number(params.scanOffset) || 0),
+      metaOffset: Math.max(0, Number(params.metaOffset) || 0),
+      skipMetadata: Boolean(params.skipMetadata),
       scanLimit: params.scanLimit ? Math.min(Math.max(Number(params.scanLimit), 5), 150) : 35,
       projectLabelHints: host.projectLabelHints || {},
     },
@@ -391,11 +428,12 @@ export async function searchRemoteHost(host, params = {}) {
 function matchHostInList(list, hostQuery) {
   const q = String(hostQuery || '').trim().toLowerCase();
   if (!q) return null;
+  // Check exact id -> sshAlias -> aliases membership BEFORE display label so a label never shadows another host's alias
   return (
     list.find((h) => h.id.toLowerCase() === q) ||
     list.find((h) => h.sshAlias.toLowerCase() === q) ||
-    list.find((h) => h.label.toLowerCase() === q) ||
     list.find((h) => (h.aliases || []).some((a) => a.toLowerCase() === q)) ||
+    list.find((h) => h.label.toLowerCase() === q) ||
     null
   );
 }
@@ -701,12 +739,42 @@ def remove_toml_table_block(raw_content, target_segs, include_subtables=True):
     return True, updated
 
 
+def _detect_conflicting_key_def(raw_content, target_segs):
+    # Guard against duplicate-key TOML when target is already defined via dotted keys or inline tables
+    # e.g. 'mcp_servers.cross_threads.command = ...' or '[mcp_servers] / cross_threads = { ... }'
+    before = scan_toml_structure(raw_content)
+    if len(target_segs) < 2:
+        return
+    table_by_line = {}
+    for idx, t in enumerate(before["tables"]):
+        end = _span_end(before["lines"], before["tables"], idx)
+        for ln in range(t["lineIndex"] + 1, end):
+            table_by_line[ln] = t["segments"]
+    dotted_full = ".".join(target_segs)
+    parent_segs = target_segs[:-1]
+    leaf = target_segs[-1]
+    for ln, raw_line in enumerate(before["lines"]):
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#") or stripped.startswith("["):
+            continue
+        if "=" not in stripped:
+            continue
+        lhs = stripped.split("=", 1)[0].strip()
+        norm_lhs = re.sub(r"[\s\"']", "", lhs)
+        cur_table = table_by_line.get(ln, [])
+        if cur_table == parent_segs and (norm_lhs == leaf or norm_lhs.startswith(leaf + ".")):
+            raise ValueError("TOML 已通过行内表或点分键定义了 " + dotted_full + "，为避免重复键冲突已安全中止")
+        if not cur_table and (norm_lhs == dotted_full or norm_lhs.startswith(dotted_full + ".")):
+            raise ValueError("TOML 顶层已通过点分键定义了 " + dotted_full + "，为避免重复键冲突已安全中止")
+
+
 def upsert_toml_table_block(raw_content, target_segs, block_text):
     before = scan_toml_structure(raw_content)
     block_lines = re.split(r"\r?\n", block_text.strip())
     scan_toml_structure("\n".join(block_lines) + "\n")
     exact = [i for i, t in enumerate(before["tables"]) if _table_matches(t["segments"], target_segs, False)]
     if not exact:
+        _detect_conflicting_key_def(raw_content, target_segs)
         base = list(before["lines"])
         while base and base[-1].strip() == "":
             base.pop()
@@ -737,7 +805,9 @@ def upsert_toml_table_block(raw_content, target_segs, block_text):
     return updated != raw_content, updated
 
 
-def atomic_write_text(file_path, content):
+def atomic_write_bytes(file_path, data_bytes):
+    if os.path.islink(file_path):
+        file_path = os.path.realpath(file_path)
     parent = os.path.dirname(file_path) or "."
     os.makedirs(parent, exist_ok=True)
     mode = None
@@ -748,8 +818,8 @@ def atomic_write_text(file_path, content):
             mode = None
     fd, tmp_path = tempfile.mkstemp(prefix="." + os.path.basename(file_path) + ".tmp.", dir=parent)
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            f.write(content)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data_bytes)
             f.flush()
             try:
                 os.fsync(f.fileno())
@@ -770,11 +840,42 @@ def atomic_write_text(file_path, content):
         raise
 
 
-payload = json.loads(sys.stdin.read())
+def atomic_write_text(file_path, content):
+    atomic_write_bytes(file_path, content.encode("utf-8"))
+
+
+def _emit_json(obj):
+    out_s = json.dumps(obj, ensure_ascii=True)
+    if globals().get("_EMIT_SENTINEL"):
+        sys.stdout.write("\n@@CT_JSON@@" + out_s + "\n")
+    else:
+        sys.stdout.write(out_s)
+
+
+payload = globals()["_PAYLOAD"] if "_PAYLOAD" in globals() else json.loads(sys.stdin.read())
 mode = payload.get("mode", "install")
 
 if mode == "uninstall":
     removed = []
+    cfg = os.path.join(CODEX_DIR, "config.toml")
+    # Update config.toml FIRST so if TOML parsing aborts we do not leave Codex pointing at a deleted server.mjs
+    if os.path.isfile(cfg):
+        try:
+            with open(cfg, "r", encoding="utf-8", newline="") as f:
+                txt = f.read()
+        except UnicodeDecodeError:
+            _emit_json({"ok": False, "error": "安全中止卸载：远端 config.toml 包含非 UTF-8 字节，拒绝改写", "removed": removed})
+            sys.exit(0)
+        try:
+            changed, new_txt = remove_toml_table_block(txt, ["mcp_servers", "cross_threads"], include_subtables=True)
+        except Exception as e:
+            _emit_json({"ok": False, "error": "安全中止卸载 config.toml 更新: " + str(e), "removed": removed})
+            sys.exit(0)
+        if changed:
+            bak = cfg + ".bak.cross-threads"
+            atomic_write_text(bak, txt)
+            atomic_write_text(cfg, new_txt)
+            removed.append("config.toml:[mcp_servers.cross_threads]")
     if os.path.isdir(PLUGIN_DIR):
         shutil.rmtree(PLUGIN_DIR, ignore_errors=True)
         removed.append(PLUGIN_DIR)
@@ -782,22 +883,7 @@ if mode == "uninstall":
     if os.path.isdir(skill_dir):
         shutil.rmtree(skill_dir, ignore_errors=True)
         removed.append(skill_dir)
-    cfg = os.path.join(CODEX_DIR, "config.toml")
-    if os.path.isfile(cfg):
-        with open(cfg, "r", encoding="utf-8", errors="replace") as f:
-            txt = f.read()
-        try:
-            changed, new_txt = remove_toml_table_block(txt, ["mcp_servers", "cross_threads"], include_subtables=True)
-        except Exception as e:
-            sys.stdout.write(json.dumps({"ok": False, "error": "安全中止卸载 config.toml 更新: " + str(e), "removed": removed}, ensure_ascii=True))
-            sys.exit(0)
-        if changed:
-            bak = cfg + ".bak.cross-threads"
-            if not os.path.exists(bak):
-                atomic_write_text(bak, txt)
-            atomic_write_text(cfg, new_txt)
-            removed.append("config.toml:[mcp_servers.cross_threads]")
-    sys.stdout.write(json.dumps({"ok": True, "removed": removed}, ensure_ascii=True))
+    _emit_json({"ok": True, "removed": removed})
     sys.exit(0)
 
 # Find Node >= 18 binary on remote
@@ -824,15 +910,13 @@ for c in cands:
             pass
 
 if not node_path:
-    sys.stdout.write(json.dumps({"ok": False, "error": "远端未找到 Node.js >= 18，无法部署远端 MCP Server"}, ensure_ascii=True))
+    _emit_json({"ok": False, "error": "远端未找到 Node.js >= 18，无法部署远端 MCP Server"})
     sys.exit(0)
 
-# Write plugin files
+# Write plugin files atomically
 for rel, b64 in (payload.get("files") or {}).items():
     dest = os.path.join(PLUGIN_DIR, rel)
-    os.makedirs(os.path.dirname(dest), exist_ok=True)
-    with open(dest, "wb") as f:
-        f.write(base64.b64decode(b64))
+    atomic_write_bytes(dest, base64.b64decode(b64))
 
 # Write remote mcp_config.json with detected node_path + --local-only
 mcp_cfg = {
@@ -849,9 +933,45 @@ mcp_cfg = {
 }
 atomic_write_text(os.path.join(PLUGIN_DIR, "mcp_config.json"), json.dumps(mcp_cfg, indent=2, ensure_ascii=False) + "\n")
 
-# Configure remote Codex if ~/.codex exists
+# Run smoke test BEFORE touching remote ~/.codex/config.toml so broken builds never corrupt Codex config
+smoke_ok = False
+smoke_out = ""
+smoke_data = None
+proc = None
+try:
+    proc = subprocess.Popen(
+        [node_path, os.path.join(PLUGIN_DIR, "dist", "server.mjs"), "--smoke-test", "--local-only"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    out_b, err_b = proc.communicate(timeout=15)
+    out_s = (out_b or b"").decode("utf-8", "replace").strip()
+    err_s = (err_b or b"").decode("utf-8", "replace").strip()
+    if proc.returncode == 0 and out_s:
+        last_line = [ln.strip() for ln in out_s.splitlines() if ln.strip()][-1]
+        smoke_data = json.loads(last_line)
+        smoke_ok = bool(smoke_data.get("ok"))
+        smoke_out = last_line
+    else:
+        smoke_out = (err_s or out_s or ("exit code " + str(proc.returncode)))[:400]
+except subprocess.TimeoutExpired:
+    if proc is not None:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.communicate(timeout=2)
+        except Exception:
+            pass
+    smoke_out = "远端冒烟测试超时 (15s)"
+except Exception as e:
+    smoke_out = str(e)
+
+# Configure remote Codex ONLY after smoke test passes (with --local-only and --no-app-tools for headless remote CLI)
 codex_configured = False
-if os.path.isdir(CODEX_DIR):
+codex_error = ""
+if smoke_ok and os.path.isdir(CODEX_DIR):
     skill_src = os.path.join(PLUGIN_DIR, "skills", "cross-threads", "SKILL.md")
     skill_dst = os.path.join(CODEX_DIR, "skills", "cross-threads", "SKILL.md")
     if os.path.isfile(skill_src):
@@ -862,58 +982,53 @@ if os.path.isdir(CODEX_DIR):
     block = (
         "[mcp_servers.cross_threads]\n"
         + "command = " + json.dumps(node_path) + "\n"
-        + "args = [" + json.dumps(server_js) + ', "--local-only"]\n'
+        + "args = [" + json.dumps(server_js) + ', "--local-only", "--no-app-tools"]\n'
         + "startup_timeout_sec = 30"
     )
     existing = ""
+    utf8_ok = True
     if os.path.isfile(cfg):
-        with open(cfg, "r", encoding="utf-8", errors="replace") as f:
-            existing = f.read()
-    try:
-        changed, updated = upsert_toml_table_block(existing, ["mcp_servers", "cross_threads"], block)
-    except Exception as e:
-        sys.stdout.write(json.dumps({"ok": False, "error": "安全中止更新远端 config.toml: " + str(e)}, ensure_ascii=True))
-        sys.exit(0)
-    if changed or not os.path.isfile(cfg):
-        bak = cfg + ".bak.cross-threads"
-        if existing and not os.path.exists(bak):
-            atomic_write_text(bak, existing)
-        atomic_write_text(cfg, updated)
-    codex_configured = True
+        try:
+            with open(cfg, "r", encoding="utf-8", newline="") as f:
+                existing = f.read()
+        except UnicodeDecodeError:
+            utf8_ok = False
+            codex_error = "远端 config.toml 包含非 UTF-8 字节，已安全跳过自动更新"
+    if utf8_ok:
+        try:
+            changed, updated = upsert_toml_table_block(existing, ["mcp_servers", "cross_threads"], block)
+            if changed or not os.path.isfile(cfg):
+                bak = cfg + ".bak.cross-threads"
+                if existing:
+                    atomic_write_text(bak, existing)
+                atomic_write_text(cfg, updated)
+            codex_configured = True
+        except Exception as e:
+            codex_error = "安全中止更新远端 config.toml: " + str(e)
 
-# Run smoke test on deployed remote server (keep stdout/stderr separate so Node ExperimentalWarning doesn't corrupt JSON)
-smoke_ok = False
-smoke_out = ""
-smoke_data = None
-try:
-    proc = subprocess.Popen(
-        [node_path, os.path.join(PLUGIN_DIR, "dist", "server.mjs"), "--smoke-test", "--local-only"],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    out_b, err_b = proc.communicate(timeout=12)
-    out_s = (out_b or b"").decode("utf-8", "replace").strip()
-    err_s = (err_b or b"").decode("utf-8", "replace").strip()
-    if proc.returncode == 0 and out_s:
-        last_line = [ln.strip() for ln in out_s.splitlines() if ln.strip()][-1]
-        smoke_data = json.loads(last_line)
-        smoke_ok = bool(smoke_data.get("ok"))
-        smoke_out = last_line
-    else:
-        smoke_out = (err_s or out_s or ("exit code " + str(proc.returncode)))[:400]
-except Exception as e:
-    smoke_out = str(e)
-
-sys.stdout.write(json.dumps({
-    "ok": smoke_ok,
+_emit_json({
+    "ok": smoke_ok and (not codex_error),
+    "error": codex_error or ("" if smoke_ok else ("远端冒烟测试失败: " + smoke_out)),
     "nodePath": node_path,
     "nodeVersion": node_ver,
     "pluginDir": PLUGIN_DIR,
     "codexConfigured": codex_configured,
     "smokeOutput": smoke_out,
     "smokeData": smoke_data,
-}, ensure_ascii=True))
+})
 `;
+
+const REMOTE_INSTALL_BOOTSTRAP =
+  `python3 -c "import json,sys; d=json.loads(sys.stdin.buffer.read().decode('utf-8')); exec(compile(d['script'].encode('utf-8'),'<ct-install>','exec'),{'_PAYLOAD':d['payload'],'_EMIT_SENTINEL':True})"`;
+
+function assertNotLocalLoopbackTarget(host, action) {
+  if (process.platform === 'win32') return; // Remote target is Linux; local is Windows
+  const h = String(host?.hostName || host?.sshAlias || '').trim().toLowerCase();
+  const isLoopback = h === 'localhost' || h === '127.0.0.1' || h === '::1';
+  if (isLoopback) {
+    throw new Error(`出于安全策略，禁止对本机回环地址 (${h}) 执行远端${action}，以免误删或覆盖本机插件安装。`);
+  }
+}
 
 /**
  * Scheme B: 1-click deploy self-contained `cross-threads` plugin + Codex MCP
@@ -921,6 +1036,7 @@ sys.stdout.write(json.dumps({
  */
 export async function deployRemoteHost(host, { pluginRootDir, dataDir = '', indexOptions = {} }) {
   assertHostEnabled(host, '部署远端插件');
+  assertNotLocalLoopbackTarget(host, '部署');
   const requiredFiles = [
     'dist/server.mjs',
     'dist/app.html',
@@ -939,31 +1055,26 @@ export async function deployRemoteHost(host, { pluginRootDir, dataDir = '', inde
     files[rel] = fs.readFileSync(abs).toString('base64');
   }
 
-  let version = '0.5.4';
+  let version = '0.5.5';
   try {
     version = JSON.parse(fs.readFileSync(path.join(pluginRootDir, 'plugin.json'), 'utf8')).version || version;
   } catch {}
 
-  const payloadJson = JSON.stringify({ mode: 'install', files });
-  const pyB64 = Buffer.from(REMOTE_INSTALL_PY, 'utf8').toString('base64');
-  const remoteCmd = `python3 -c "import base64; exec(base64.b64decode('${pyB64}').decode('utf-8'))"`;
-
-  const { stdout } = await runSshWithStdin(host.sshAlias, remoteCmd, payloadJson, 30000);
-  const result = JSON.parse(stdout.trim());
+  const envelopeJson = JSON.stringify({ script: REMOTE_INSTALL_PY, payload: { mode: 'install', files } });
+  // Scale timeout generously for 4MB+ upload over slow SSH links + remote Node smoke test
+  const { stdout } = await runSshWithStdin(host.sshAlias, REMOTE_INSTALL_BOOTSTRAP, envelopeJson, 120000);
+  const result = parseRemoteJsonOutput(stdout);
 
   if (result.ok) {
-    upsertManagedHost(
+    updateManagedHostStatus(
       dataDir,
+      host.id,
       {
-        id: host.id,
-        sshAlias: host.sshAlias,
-        label: host.label,
-        enabled: true,
         remotePluginVersion: version,
         remoteCodexConfigured: Boolean(result.codexConfigured),
         lastError: '',
       },
-      indexOptions
+      { requireEnabled: true, options: indexOptions }
     );
   }
   return { ...result, version };
@@ -971,24 +1082,20 @@ export async function deployRemoteHost(host, { pluginRootDir, dataDir = '', inde
 
 export async function uninstallRemoteHost(host, { dataDir = '', indexOptions = {} } = {}) {
   assertHostEnabled(host, '卸载远端插件');
-  const payloadJson = JSON.stringify({ mode: 'uninstall' });
-  const pyB64 = Buffer.from(REMOTE_INSTALL_PY, 'utf8').toString('base64');
-  const remoteCmd = `python3 -c "import base64; exec(base64.b64decode('${pyB64}').decode('utf-8'))"`;
-  const { stdout } = await runSshWithStdin(host.sshAlias, remoteCmd, payloadJson, 15000);
-  const result = JSON.parse(stdout.trim());
+  assertNotLocalLoopbackTarget(host, '卸载');
+  const envelopeJson = JSON.stringify({ script: REMOTE_INSTALL_PY, payload: { mode: 'uninstall' } });
+  const { stdout } = await runSshWithStdin(host.sshAlias, REMOTE_INSTALL_BOOTSTRAP, envelopeJson, 30000);
+  const result = parseRemoteJsonOutput(stdout);
 
   if (result.ok) {
-    upsertManagedHost(
+    updateManagedHostStatus(
       dataDir,
+      host.id,
       {
-        id: host.id,
-        sshAlias: host.sshAlias,
-        label: host.label,
-        enabled: host.enabled,
         remotePluginVersion: '',
         remoteCodexConfigured: false,
       },
-      indexOptions
+      { requireEnabled: false, options: indexOptions }
     );
   }
   return result;
